@@ -79,9 +79,9 @@ static inline __attribute__((always_inline)) V path(
       sum+=cor;
       if (eye) eye->volume+=cor;
     }
-    if (!simple && !inside && w->fire) {
+    if (!simple && !inside && (w->fire || w->cryo)) {
       V before=sum;
-      pt_flame(w,r,h.t,time,draw(n,key+BounceDims),pdf ? fire_share : rgb(1),&weight,&sum);
+      pt_flame(w,r,h.t,time,draw(n,key+BounceDims),pdf ? fire_share : rgb(1),spread,width,&weight,&sum);
       pt_lg_add(lg,0u,sum-before);
       if (eye && !depth) eye->volume+=sum-before;
     }
@@ -90,7 +90,7 @@ static inline __attribute__((always_inline)) V path(
     bool hazy=w->fog0.x>0.f && first_surf;
     if (w->panes || w->mists) {
       V before=sum;
-      h=pt_panes(w,h,&r,time,n,depth,spread,&mask,&weight,&sum,&pdf,fire_share,!inside,
+      h=pt_panes(w,h,&r,time,n,depth,spread,width,&mask,&weight,&sum,&pdf,fire_share,!inside,
                  hazy ? sheer_z : fog_dist,fog_op,(eye && !depth) ? &eye->volume : NULL);
       pt_lg_add(lg,0u,sum-before);
     }
@@ -106,8 +106,11 @@ static inline __attribute__((always_inline)) V path(
     if (eye && first_surf && mask==Primary) eye->transmittance=weight;
     if (!found(h)) {
       if (w->fog0.x>0.f && w->fog3.x>0.f) pt_fog_miss(w,r,hazy,terminal,fog_path,inside!=NULL,mask==Primary,sheer_z,fog_dist,&weight,&sum,&fog_op,eye,lg);
-      V esc=weight*(terminal ? pt_escaped_direct(w,r.d,pdf,lg,weight)
-                             : pt_escaped(w,r.d,pdf,first_surf ? bg : NULL,lg,weight));
+      // The photon pass owns sun paths through glass to the first receiver.
+      // Keep the sky and untagged suns, including on the terminal bounce.
+      bool skip_sun=receiver && caustic && !inside && c[BS_CAM_PHOTONS]>0;
+      V esc=weight*(terminal ? pt_escaped_direct(w,r.d,pdf,lg,weight,skip_sun)
+                             : pt_escaped(w,r.d,pdf,first_surf ? bg : NULL,lg,weight,skip_sun));
       sum+=esc;
       if (eye && first_surf && mask==Primary) eye->sky=esc;
       break;
@@ -356,7 +359,7 @@ static inline __attribute__((always_inline)) V path(
       cached=pt_probe_albedo(&l)*pt_indirect(e->grid,c,s.p,s.frame.z,l.through)*probe_w;
     }
     bool has_direct=w->light_count>0 || w->env_p>0;
-    bool final_mis=depth>sheer_skip && depth+1==limit && has_direct && (l.ps+l.pc)>0 && probe_w<1.f && !w->fire;
+    bool final_mis=depth>sheer_skip && depth+1==limit && has_direct && (l.ps+l.pc)>0 && probe_w<1.f && !w->fire && !w->cryo;
     bool last=simple || (depth+1==limit && !final_mis);
     bool reuse=!simple && e->di && !depth && (!c[BS_CAM_HISTORY_COUNT] || s.metal<.75f);
     bool primary_split=split && first_surf && g->id!=PaneImage;
@@ -405,7 +408,7 @@ static inline __attribute__((always_inline)) V path(
       last_lt_n=pt_light_tree_normal(&l);
     }
     if (probe_w>0.f) f.diffuse*=1.f-probe_w;
-    if (w->fire) fire_share=pt_cone(&l,-r.d,d)*f.spec/vmax(rgb(1.e-12f),f.diffuse+f.spec);
+    if (w->fire || w->cryo) fire_share=pt_cone(&l,-r.d,d)*f.spec/vmax(rgb(1.e-12f),f.diffuse+f.spec);
     V total=f.diffuse+f.spec;
     last_gloss=f.spec/vmax(rgb(1.e-10f),total);
     if (primary_split) {
@@ -436,10 +439,8 @@ static inline __attribute__((always_inline)) V path(
   return sum;
 }
 
-static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bool simple) {
-  Exposure *e=ptr;
+static inline __attribute__((always_inline)) void pixels(Exposure *e,unsigned y,bool simple,unsigned x0,unsigned x1) {
   const float *c=e->world->c;
-  unsigned x0=e->roi_x,x1=x0+e->roi_w;
   for (unsigned x=x0;x<x1;x++) {
     unsigned pixel=y*e->width+x;
     Net n={hash32(pixel+(uint32_t)c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u),0,(e->control&White)!=0};
@@ -460,10 +461,11 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
     bool mixed=false;
     for (;n.sample<count;n.sample++) {
       float t=draw(n,c[BS_CAM_LENS_RADIUS] || c[BS_CAM_CLOSE_LENS_RADIUS] ? 4 : 2);
-      Lens l=c[BS_CAM_CLOSE_TAN_HALF_FOV] ? pt_lens(c,t) : e->lens;
+      Lens l=c[BS_CAM_CLOSE_TAN_HALF_FOV] ? pt_lens(e->world,t) : e->lens;
       float u=draw(n,0),v=draw(n,1);
       if (e->world->orbit) { u=pixel_filter(u,.4165f); v=pixel_filter(v,.4165f); }
-      Ray r=pt_primary(l,c,x+u,y+v,e->width,e->height,n);
+      float flux;
+      Ray r=pt_primary(l,e->world,x+u,y+v,e->width,e->height,n,&flux);
       Guide g={.tint=rgb(1),.rough=-1,.id=UINT32_MAX,.z=60000};
       V dval=rgb(0);
       PtMedia eye={0};
@@ -471,6 +473,16 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
       if (want_groups) memset(&slg,0,sizeof slg);
       V value=path(simple,e,pixel,r,l,t,n,bg,&g,count,&meter,split ? &dval : NULL,
                    want_media ? &eye : NULL,want_groups ? &slg : NULL);
+      // Barrel clipping changes radiance, leaving coverage, guides and
+      // medium transmittance independent of the entrance pupil.
+      if (flux!=1.f) {
+        value*=flux;
+        dval*=flux;
+        eye.volume*=flux;
+        eye.sky*=flux;
+        if (want_groups)
+          for (unsigned k=0;k<PtLightGroupCount;k++) slg.g[k]*=flux;
+      }
       if (want_groups)
         for (unsigned k=0;k<PtLightGroupCount;k++)
           if (finite3(slg.g[k])) gsum.g[k]+=slg.g[k];
@@ -574,8 +586,37 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
     }
   }
 }
-static void direct_row(void *ptr,unsigned y) { Exposure *e=ptr; pixels(e,e->roi_y+y,true); }
-static void row(void *ptr,unsigned y) { Exposure *e=ptr; pixels(e,e->roi_y+y,false); }
+static void direct_row(void *ptr,unsigned y) {
+  Exposure *e=ptr;
+  pixels(e,e->roi_y+y,true,e->roi_x,e->roi_x+e->roi_w);
+}
+static void row(void *ptr,unsigned y) {
+  Exposure *e=ptr;
+  pixels(e,e->roi_y+y,false,e->roi_x,e->roi_x+e->roi_w);
+}
+void pt_pixel(Exposure *e,unsigned x,unsigned y) { pixels(e,y,false,x,x+1); }
+
+const char *pt_transport(Exposure *e,PtQueue *queue,void *context) {
+  if (!queue && !(e->control&Generic)) pt_specialize(e->world);
+  const char *err=pt_bake(e);
+  if (!err) err=pt_seed_di(e);
+  const World *w=e->world;
+  if (!err) {
+    if (e->cropped) plate_clear_roi(e);
+    if (queue) err=queue(e,context);
+    else {
+      bool simple=!(e->control&Generic) && w->c[BS_CAM_BOUNCES]==1 && !w->glass && !w->fire && !w->cryo &&
+                  !e->di && !e->grid && !w->panes && !w->mediums && !w->stellar && !haze(w->c);
+      bs_rows(e->roi_h,simple ? direct_row : row,e);
+    }
+    e->has_glossy=e->glossy!=NULL;
+    e->has_matte=e->matte!=NULL;
+    e->has_groups=e->groups!=NULL;
+  }
+  free(e->di); e->di=NULL;
+  free(e->grid); e->grid=NULL;
+  return err;
+}
 const char *pt_raw(Scene *s,Exposure *e) {
   bool dispatched=false;
   e->has_glossy=false;
@@ -583,23 +624,7 @@ const char *pt_raw(Scene *s,Exposure *e) {
   e->has_groups=false;
   const char *err=pt_gpu(s,e,&dispatched);
   if (dispatched) plate_roi_reset(e);
-  if (!err && !dispatched) {
-    if (!(e->control&Generic)) pt_specialize(e->world);
-    err=pt_bake(e);
-    if (!err) err=pt_seed_di(e);
-    const World *w=e->world;
-    bool simple=!err && !(e->control&Generic) && w->c[BS_CAM_BOUNCES]==1 && !w->glass && !w->fire &&
-                !e->di && !e->grid && !w->panes && !w->mediums && !w->stellar && !haze(w->c);
-    if (!err) {
-      if (e->cropped) plate_clear_roi(e);
-      bs_rows(e->roi_h,simple ? direct_row : row,e);
-      if (e->glossy) e->has_glossy=true;
-      if (e->matte) e->has_matte=true;
-      if (e->groups) e->has_groups=true;
-    }
-    free(e->di); e->di=NULL;
-    free(e->grid); e->grid=NULL;
-  }
+  if (!err && !dispatched) err=pt_transport(e,NULL,NULL);
   return err;
 }
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out) {
@@ -608,7 +633,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (s->fire) {
     bool active=false;
     for (unsigned k=CameraWords;k<s->stride;k+=DrawWords)
-      active|=c[k+BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME;
+      active|=c[k+BS_DRAW_KIND_SLOT]==BS_DRAW_PLUME && c[k+BS_PLUME_RESOLUTION]>0;
     if (!active) pt_quench(s);
   }
   if (c[BS_CAM_HISTORY_COUNT] && backdrop) return "temporal exposures need the environment for background";
@@ -665,7 +690,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   }
   pt_init_samples();
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
-  e.lens=pt_lens(c,0);
+  e.lens=pt_lens(&world,0);
   plate_resolve_roi(&e,&world,c);
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;

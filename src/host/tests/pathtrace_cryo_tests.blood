@@ -1,6 +1,13 @@
-/// Headless MetalRT readings in linear radiance. All probes look down -Z;
+/// Headless readings in linear radiance. All probes look down -Z;
 /// a 22.62 degree gate covers 1.6 units at the middle of each cold field.
 namespace bloodshot
+
+// The shared tracer handles cryo on Linux with either CPU or OptiX rays.
+// Keep exercising the CPU when the suite explicitly requests WGSL.
+priv fn cryo_cpu_child() -> bool needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "wgpu" { return false }
+    ensure_cpu_trace_child("cryo")?
+}
 
 priv fn cryo_meter(frame: [f32], x0: u64, x1: u64, y0: u64, y1: u64) -> V3 {
     let sum = v3(0.0,0.0,0.0)
@@ -44,7 +51,7 @@ priv fn cold_key(sun: f32, flag: bool, point: bool) -> Vec<f32> needs { Host } f
 }
 
 test "bloodshot.cryo: the jet reverses contrast with the key, respects a solid flag and emits nothing" {
-    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
     provide { Host, std.sys.SystemStdio } {
         let right = cold_key(1.0,false,false)?
         let left = cold_key(-1.0,false,false)?
@@ -68,7 +75,7 @@ test "bloodshot.cryo: the jet reverses contrast with the key, respects a solid f
 }
 
 test "bloodshot.cryo: 31 offscreen jets leave the visible jet bit-identical" {
-    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
     provide { Host } {
         let g = Geometry3D {}
         let panel = g.add(Mesh3D.panel())
@@ -114,7 +121,7 @@ priv fn cryo_column(stop: f32, radius: f32, fov: f32) -> f32 needs { Host } fail
 }
 
 test "bloodshot.cryo: a solid clips the Beer column and filtered subpixel cores conserve sigma times radius" {
-    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
     provide { Host, std.sys.SystemStdio } {
         let front = cryo_column(0.4,0.1,0.3)?
         let mid = cryo_column(0.0,0.1,0.3)?
@@ -144,7 +151,7 @@ priv fn frost_meter(time: f32, peel: f32) -> Vec<f32> needs { Host } fails { Err
 }
 
 test "bloodshot.cryo: a grazing shell hugs the tank, peels into empty air and seeks bit-identically" {
-    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
     provide { Host, std.sys.SystemStdio } {
         let frost = frost_meter(0.25,0.0)?
         let rim = cryo_meter(frost,24,26,6,26).x
@@ -222,6 +229,74 @@ test "bloodshot.cryo: opaque Aether steam hides the rear jet and yields to the f
     }
 }
 
+// The shared tracer supports the original single-scatter plume. Slide a
+// black jet through the luminous centre, keeping the fluid state fixed.
+priv fn cryo_plume(z: f32, sigma: f32) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(cryo_gate(2.0), Trace3D {
+        spp:8u32, bounces:1u32, sample_key:.Some(1u64), firefly_limit:0.0
+        air:Air3D { bounds:.Some(AirBox3D { center:v3(0.0,0.5,0.0), half_size:v3(1.5,1.5,1.5) }) }
+    })
+    s.plume(panel,Plume3D {
+        base:v3(0.0,-0.35,0.0), radius:0.42, height:1.8, age_s:0.65, resolution:32u32, seed:17
+    })
+    s.cryo_jet(panel,CryoJet3D {
+        origin:v3(0.0,-0.5,z), end:v3(0.0,1.5,z), r_core:0.12, r_sheath:0.12
+        sigma_core:sigma, sigma_sheath:0.0, albedo:v3(0.0,0.0,0.0)
+        expansion:0.0, turbulence:0.0, tear_strength:0.0
+    })
+    let p = trace_size(g,s,12u32,12u32)?
+    p[4*(6*12+6)]
+}
+
+test "bloodshot.cryo: a jet absorbs only the part of a single-scatter plume behind it" {
+    if std.os.target_os() == 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
+    provide { Host, std.sys.SystemStdio } {
+        let clear = cryo_plume(0.0,0.0)?
+        let miss = cryo_plume(6.0,60.0)?
+        let front = cryo_plume(1.0,60.0)?
+        let mixed = cryo_plume(0.0,60.0)?
+        let rear = cryo_plume(-1.0,60.0)?
+        std.sys.Stdio.eprintln("Cryo plume: clear=$clear front=$front mixed=$mixed rear=$rear")
+        assert clear>0.01 && clear.to_bits()==miss.to_bits()
+        assert front<0.01*clear && mixed>front && mixed<rear
+        assert std.f32.abs(rear-clear)<0.05*clear
+    }
+}
+
+// Only the reflected ray travels through the jet. Suppress the lamp's
+// surface highlight so all the measured radiance comes from the droplets.
+priv fn cryo_mirror(yaw: f32) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(cryo_gate(1.9),Trace3D { spp:8u32, bounces:2u32, firefly_limit:0.0 })
+    s.instance(panel,Transform3D {}.yaw(yaw),Material3D {
+        albedo:v3(0.9,0.9,0.9), metallic:1.0, roughness:0.035
+    })
+    s.point_light(panel,PointLight3D {
+        position:v3(0.85,0.0,0.5), intensity:v3(2.0,0.5,0.0), softening2:0.02, specular_scale:0.0
+    })
+    s.cryo_jet(panel,CryoJet3D {
+        origin:v3(0.85,-0.5,0.0), end:v3(0.85,1.5,0.0), r_core:0.12, r_sheath:0.14
+        sigma_core:8.0, sigma_sheath:2.0, phase_g:0.0, expansion:0.0
+    })
+    let p = trace_probe(g,s)?
+    cryo_meter(p,12,20,12,20).x
+}
+
+test "bloodshot.cryo: a polished mirror sees an illuminated jet outside the camera gate" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
+    provide { Host } {
+        let toward = cryo_mirror(0.7853982)?
+        let away = cryo_mirror(-0.7853982)?
+        assert toward>0.01 && away<0.001*toward
+    }
+}
+
 // The eye looks straight at a diffuse card. Only the offset key ray
 // crosses the narrow jet, and only the card can scatter into the lens.
 priv fn cryo_shadow(sigma: f32) -> f32 needs { Host } fails { Error } {
@@ -241,7 +316,7 @@ priv fn cryo_shadow(sigma: f32) -> f32 needs { Host } fails { Error } {
 }
 
 test "bloodshot.cryo: cold extinction attenuates the directional connection from a solid" {
-    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
     provide { Host, std.sys.SystemStdio } {
         let clear = cryo_shadow(0.0)?
         let shade = cryo_shadow(40.0)?
@@ -269,7 +344,7 @@ priv fn cryo_blend(reverse: bool) -> Vec<f32> needs { Host } fails { Error } {
 }
 
 test "bloodshot.cryo: coincident red and blue cores mix by extinction independently of record order" {
-    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
     provide { Host } {
         let a = cryo_blend(false)?
         let b = cryo_blend(true)?
@@ -282,8 +357,8 @@ test "bloodshot.cryo: coincident red and blue cores mix by extinction independen
     }
 }
 
-test "bloodshot.cryo: the verifier and Metal reject inverted jet radii and overflow of the field mask" {
-    if std.os.target_os() != 1u8 { return }
+test "bloodshot.cryo: the verifier and tracer reject inverted jet radii and overflow of the field mask" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
     provide { Host } {
         let g = Geometry3D {}
         let panel = g.add(Mesh3D.panel())
@@ -316,7 +391,7 @@ test "bloodshot.cryo: the verifier and Metal reject inverted jet radii and overf
 // 45 cm root is narrower than half a pixel. Follow the whole curve
 // across pixel boundaries, from the vent through the fading tail.
 test "bloodshot.cryo: a distant bent subpixel jet has no holes along its flight" {
-    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if cryo_cpu_child()? { return } }
     provide { Host, std.sys.SystemStdio } {
         let g = Geometry3D {}
         let panel = g.add(Mesh3D.panel())

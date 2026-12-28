@@ -60,7 +60,6 @@ priv fn mist_exclude_scene(panel: MeshId, with_box: bool, feather: f32, half_z: 
 }
 
 test "bloodshot.gpu: oriented volume exclusion box clears Mist3D without a plume" {
-    if std.os.target_os() != 1u8 { return }
     provide { Host } {
         let g = Geometry3D {}
         let panel = g.add(Mesh3D.panel())

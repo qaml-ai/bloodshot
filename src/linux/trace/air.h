@@ -12,6 +12,7 @@ static inline V4 catmull(float t) {
 #pragma GCC visibility push(hidden)
 Chord pt_thermal_chord(const float *c,Ray r,float end);
 Chord pt_chord(const float *c,Ray r,float end);
+V pt_billow(V q,float t);
 float pt_density(const float *c,V p);
 float pt_density_world(const World *w,V p);
 float pt_comb(const float *c,V origin,V delta,float tau,unsigned seed,unsigned taps);

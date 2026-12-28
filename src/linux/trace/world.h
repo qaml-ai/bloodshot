@@ -120,6 +120,9 @@ typedef struct {
   // Emitter ids grow from the start of lights, mist ids from the end.
   uint32_t count,*lights,light_count,mists;
   float contact_range,contact_loss;
+  // World-scaled local coordinates keep the feather distance in metres.
+  struct { Axes inverse; V center,extent; float feather; } exclusions[BS_EXCLUDE_BOX_MAX];
+  unsigned exclusion_count;
   V4 fog0,fog1,fog3,fog4,air0,air1;
   float fog_sun_inscatter,fog_anisotropy;
   Tree tree;
@@ -128,6 +131,7 @@ typedef struct {
   const Object *orbit;
   const Material *pilot;
   struct Fire *fire;
+  struct CryoSet *cryo;
   const Dome *dome;
   const struct PtSpheres *spheres;
   uint32_t sphere_clouds;
@@ -135,7 +139,11 @@ typedef struct {
   struct PtNullVol *null_vols;
   uint32_t null_vol_count;
   void *light_tree;
+  // Set only while running shared shading with a hardware ray queue.
+  Hit (*intersect)(Ray,float,uint32_t,float,float,uint32_t *);
   float env_p,map_pitch;
+  V4 pupil; // barrel clip, inverse squeeze and focal plane slopes (right, up)
+  V2 shift; // sensor offset in raster units divided by image size
 } World;
 static inline bool pt_is_sphere_hit(const World *w,uint32_t id) {
   return w->spheres && id!=UINT32_MAX && id>=w->count;

@@ -18,6 +18,13 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
   float kind=m->finish.w;
   if (!integer(kind,BS_DRAW_KIND_MIN,BS_DRAW_KIND_MAX))
     return mat_fail(reason,cap,"kind=%g out of integer [%d, %d]",kind,BS_DRAW_KIND_MIN,BS_DRAW_KIND_MAX);
+  if (kind==BS_DRAW_PLUME && m->detail.x==BS_PLUME_EXCLUDE_BOX) {
+    if (v_min3(m->base.xyz)<=0 || m->cone.x<0 || !integer(m->cone.y,0,1) ||
+        !finite3(m->fuzz.xyz) || !finite3(m->surface.xyz))
+      return mat_fail(reason,cap,"invalid Scene3D volume exclusion bounds or feather");
+    if (m->cone.y) return mat_fail(reason,cap,"solid plume simulation obstacles require the Metal backend");
+    return true;
+  }
   float alpha_bind=pt_alpha_binding(m);
   if (!integer(alpha_bind,0,9*4096-1))
     return mat_fail(reason,cap,"invalid alpha_map binding");
@@ -25,7 +32,21 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
     return mat_fail(reason,cap,"alpha_cutoff=%g out of [0, 1]",m->optic.w);
   if (!integer(m->close_y.w,0,5))
     return mat_fail(reason,cap,"reflection_set=%g out of integer [0, 5]",m->close_y.w);
-  if (kind==BS_DRAW_CRYO) return mat_fail(reason,cap,"Scene3D cryo fields require the Metal backend");
+  if (kind==BS_DRAW_CRYO) {
+    bool jet=m->scatter.w==1;
+    V axis=m->cone.xyz-m->origin.xyz;
+    if (!jet && m->scatter.w!=2) return mat_fail(reason,cap,"unknown cryo field shape");
+    if (dot(axis,axis)<1.e-12f || !isfinite(dot(axis,axis)))
+      return mat_fail(reason,cap,"cryo field needs distinct endpoints");
+    if (m->cone.w<=0 || m->lamp.w<=0 || (jet && m->lamp.w<m->cone.w))
+      return mat_fail(reason,cap,"cryo field needs positive radii and width, r_sheath >= r_core");
+    if (!nonnegative(m->medium.xyz) || m->scatter.x<=0)
+      return mat_fail(reason,cap,"cryo field needs nonnegative extinction and expansion, positive curl_freq");
+    if (!nonnegative(m->base.xyz) || peak(m->base.xyz)>1 || m->base.w!=sat(m->base.w) ||
+        m->scatter.y!=sat(m->scatter.y) || fabsf(m->detail.z)>.95f)
+      return mat_fail(reason,cap,"cryo albedo, turbulence and tear/peel must be in [0, 1], phase_g in [-0.95, 0.95]");
+    return true;
+  }
   if (kind==BS_DRAW_MIST) {
     if (m->cone.y!=sat(m->cone.y))
       return mat_fail(reason,cap,"mist folds=%g out of [0, 1]",m->cone.y);
@@ -178,8 +199,6 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
   if (!nonnegative(m->emit.xyz))
     return mat_fail(reason,cap,"emission has negative component (%g)",v_min3(m->emit.xyz));
   if (kind==BS_DRAW_PLUME) {
-    if (m->detail.x==BS_PLUME_EXCLUDE_BOX)
-      return mat_fail(reason,cap,"Scene3D volume exclusion boxes require the Metal backend");
     if (m->scatter.x!=0 || m->scatter.y!=0 || m->scatter.z!=0 || m->scatter.w!=0 ||
         (m->detail.x>0 && (m->fuzz.w!=0 || m->surface.x!=0 || m->surface.y!=0)))
       return mat_fail(reason,cap,"Scene3D plume extended solver/render/curl/droplet fields require the Metal backend");

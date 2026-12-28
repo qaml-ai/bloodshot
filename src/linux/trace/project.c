@@ -17,7 +17,8 @@ static V2 screen(Lens l,V p,int w,int h) {
   V q=p-l.eye;
   float z=dot(l.fwd,q);
   if (z<=0) return (V2){-2,-2};
-  return (V2){(w-1)*.5f,(h-1)*.5f}+(V2){dot(l.right,q),-dot(l.up,q)}*(h/(2*z*l.slope));
+  V2 center=(V2){(w-1)*.5f,(h-1)*.5f}-l.shift*(V2){w,h};
+  return center+(V2){dot(l.right,q),-dot(l.up,q)}*(h/(2*z*l.slope));
 }
 static V virtual_hit(const World *w,Guide g,Echo echo,V n) {
   Pose front=at_time(w->objects+g.id,.5f);

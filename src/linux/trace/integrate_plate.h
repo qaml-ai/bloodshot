@@ -24,7 +24,7 @@ static inline unsigned budget(const Exposure *e,unsigned x,unsigned y) {
   if (w->alpha) pt_set_coverage_key(hash32(y*e->width+x+(uint32_t)w->c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u));
   for (unsigned i=0;i<w->pilots;i++) {
     float t=w->pilots==1 ? .5f : .125f+i*.75f;
-    Lens l=w->c[BS_CAM_CLOSE_TAN_HALF_FOV] ? pt_lens(w->c,t) : e->lens;
+    Lens l=w->c[BS_CAM_CLOSE_TAN_HALF_FOV] ? pt_lens(w,t) : e->lens;
     Ray r={l.eye,unit(axis_ray(l,x+.5f,y+.5f,e->width,e->height))};
     Hit h=pt_hit(w,r,t,Primary,0,FLT_MAX);
     if (found(h) && w->objects[h.id].m.medium.w>1) return full;

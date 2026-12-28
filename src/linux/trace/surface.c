@@ -80,7 +80,8 @@ void pt_specialize(World *w) {
   pt_packs(w);
   bool clear_shadow=w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
       w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
-  w->softboxes=w->light_count && !w->panes && !clear_shadow && !w->mediums && !w->dome && !w->fire && !haze(w->c);
+  w->softboxes=w->light_count && !w->panes && !clear_shadow && !w->mediums && !w->dome &&
+               !w->fire && !w->cryo && !haze(w->c);
   for (unsigned i=0;i<w->light_count;i++) {
     const Material *m=&w->objects[w->lights[i]].m;
     if (m->finish.w>2 || pt_lamp_ignore(m)) w->softboxes=false;

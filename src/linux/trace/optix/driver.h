@@ -1,5 +1,5 @@
-// Included only in the separately compiled module. Keep one pipeline and
-// primary context for the process. No scene data survives a request.
+// Included only in the separately compiled module. Lazily link the two
+// entry points in one primary context. No scene data survives a request.
 #pragma once
 #include <cuda.h>
 #include <optix.h>
@@ -15,16 +15,19 @@ static const char program[]={
 ,0};
 
 typedef struct {
+  OptixModule module;
+  OptixProgramGroup groups[4];
+  OptixPipeline pipeline;
+  OptixShaderBindingTable sbt;
+} Pipeline;
+typedef struct {
   CUcontext cuda;
   CUdevice device;
   char name[128];
   void *library;
   OptixFunctionTable api;
   OptixDeviceContext context;
-  OptixModule module;
-  OptixProgramGroup groups[3];
-  OptixPipeline pipeline;
-  OptixShaderBindingTable sbt;
+  Pipeline general,rigid;
 } Driver;
 static Driver gpu;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
@@ -37,6 +40,8 @@ typedef struct {
   CUdeviceptr *buffers;
   size_t allocated,limit;
   char log[1024];
+  uint64_t rays;
+  Pipeline *pass;
 } Request;
 
 static bool cuda_ok(Request *r,CUresult code,const char *op) {
@@ -54,7 +59,7 @@ static bool optix_ok(Request *r,OptixResult code,const char *op) {
 #define CUDA(call) do { if (!cuda_ok(r,(call),#call)) return false; } while (0)
 #define OPTIX(call) do { if (!optix_ok(r,gpu.api.call,#call)) return false; } while (0)
 
-static bool pipeline(Request *r) {
+static bool initialize(Request *r) {
   gpu.library=dlopen("libnvoptix.so.1",RTLD_NOW|RTLD_LOCAL);
   OptixQueryFunctionTable_t *query=gpu.library ?
     (OptixQueryFunctionTable_t *)dlsym(gpu.library,"optixQueryFunctionTable") : NULL;
@@ -63,58 +68,88 @@ static bool pipeline(Request *r) {
     return false;
   }
   OPTIX(optixDeviceContextCreate(gpu.cuda,NULL,&gpu.context));
+  return true;
+}
+
+// Opaque, untextured, isotropic triangles can use a smaller program and
+// a fixed two-level traversal graph. Camera motion and AOV requests are
+// independent of this choice. Never select by film name or sample count.
+static bool rigid_scene(const RtFrame *f) {
+  const RtLaunch *h=&f->launch;
+  if (f->shade || h->motion_count || h->image_count || h->alpha || h->sphere_count) return false;
+  for (unsigned i=0;i<h->count;i++) {
+    const RtDraw *o=h->draws+i;
+    if (o->material.medium.w>1 || o->material.anisotropy || o->maps.water ||
+        (h->spans[4*o->mesh+1]&(BS_SPAN_MOVING|BS_SPAN_PAINT))) return false;
+  }
+  return true;
+}
+
+static bool pipeline(Request *r) {
+  if (!gpu.context && !initialize(r)) return false;
+  Pipeline *p=r->pass;
+  bool rigid=p==&gpu.rigid;
   OptixPipelineCompileOptions compile={
-    .traversableGraphFlags=OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING,
+    .usesMotionBlur=!rigid,
+    .traversableGraphFlags=rigid ? OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING
+                                 : OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY,
     .numPayloadValues=5,.numAttributeValues=2,.pipelineLaunchParamsVariableName="frame",
-    .usesPrimitiveTypeFlags=OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE
+    .usesPrimitiveTypeFlags=OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE|(rigid ? 0 : OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM)
   };
   OptixModuleCompileOptions options={.maxRegisterCount=OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT,
     .optLevel=OPTIX_COMPILE_OPTIMIZATION_DEFAULT,.debugLevel=OPTIX_COMPILE_DEBUG_LEVEL_NONE};
   size_t length=sizeof r->log;
-  OPTIX(optixModuleCreate(gpu.context,&options,&compile,program,sizeof program-1,r->log,&length,&gpu.module));
+  OPTIX(optixModuleCreate(gpu.context,&options,&compile,program,sizeof program-1,r->log,&length,&p->module));
 
   OptixProgramGroupDesc stages[]={
-    {.kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN,.raygen={gpu.module,"__raygen__paths"}},
-    {.kind=OPTIX_PROGRAM_GROUP_KIND_MISS,.miss={gpu.module,"__miss__sky"}},
+    {.kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN,.raygen={p->module,rigid ? "__raygen__rigid" : "__raygen__paths"}},
+    {.kind=OPTIX_PROGRAM_GROUP_KIND_MISS,.miss={p->module,"__miss__sky"}},
     {.kind=OPTIX_PROGRAM_GROUP_KIND_HITGROUP,
-     .hitgroup={.moduleCH=gpu.module,.entryFunctionNameCH="__closesthit__triangle"}}
+     .hitgroup={.moduleCH=p->module,.entryFunctionNameCH="__closesthit__triangle",
+                .moduleAH=rigid ? NULL : p->module,.entryFunctionNameAH=rigid ? NULL : "__anyhit__coverage"}},
+    {.kind=OPTIX_PROGRAM_GROUP_KIND_HITGROUP,
+     .hitgroup={.moduleCH=p->module,.entryFunctionNameCH="__closesthit__sphere",
+                .moduleIS=p->module,.entryFunctionNameIS="__intersection__sphere"}}
   };
   OptixProgramGroupOptions group_options={0};
-  alignas(OPTIX_SBT_RECORD_ALIGNMENT) unsigned char records[3][OPTIX_SBT_RECORD_HEADER_SIZE];
-  for (unsigned i=0;i<3;i++) {
+  alignas(OPTIX_SBT_RECORD_ALIGNMENT) unsigned char records[4][OPTIX_SBT_RECORD_HEADER_SIZE];
+  unsigned count=rigid ? 3 : 4;
+  for (unsigned i=0;i<count;i++) {
     length=sizeof r->log;
     r->log[0]=0;
-    OPTIX(optixProgramGroupCreate(gpu.context,&stages[i],1,&group_options,r->log,&length,gpu.groups+i));
-    OPTIX(optixSbtRecordPackHeader(gpu.groups[i],records[i]));
+    OPTIX(optixProgramGroupCreate(gpu.context,&stages[i],1,&group_options,r->log,&length,p->groups+i));
+    OPTIX(optixSbtRecordPackHeader(p->groups[i],records[i]));
   }
   OptixPipelineLinkOptions link={.maxTraceDepth=1};
   length=sizeof r->log;
   r->log[0]=0;
-  OPTIX(optixPipelineCreate(gpu.context,&compile,&link,gpu.groups,3,r->log,&length,&gpu.pipeline));
-  // Paths iterate in raygen. At most one closest-hit or miss frame sits
-  // above it. There are no callables or custom intersections.
-  OptixStackSizes sizes[3]={0};
-  for (unsigned i=0;i<3;i++)
-    OPTIX(optixProgramGroupGetStackSize(gpu.groups[i],&sizes[i],gpu.pipeline));
-  unsigned extra=sizes[1].cssMS>sizes[2].cssCH ? sizes[1].cssMS : sizes[2].cssCH;
-  OPTIX(optixPipelineSetStackSize(gpu.pipeline,0,0,sizes[0].cssRG+extra,2));
+  OPTIX(optixPipelineCreate(gpu.context,&compile,&link,p->groups,count,r->log,&length,&p->pipeline));
+  // One trace at a time, at most IAS -> motion transform -> GAS.
+  OptixStackSizes sizes[4]={0};
+  for (unsigned i=0;i<count;i++)
+    OPTIX(optixProgramGroupGetStackSize(p->groups[i],&sizes[i],p->pipeline));
+  unsigned extra=sizes[1].cssMS;
+  for (unsigned i=2;i<count;i++) {
+    if (sizes[i].cssCH>extra) extra=sizes[i].cssCH;
+    unsigned intersection=sizes[i].cssIS+sizes[i].cssAH;
+    if (intersection>extra) extra=intersection;
+  }
+  OPTIX(optixPipelineSetStackSize(p->pipeline,0,0,sizes[0].cssRG+extra,rigid ? 2 : 3));
   CUdeviceptr base;
-  CUDA(cuMemAlloc(&base,sizeof records));
   unsigned stride=sizeof records[0];
-  gpu.sbt=(OptixShaderBindingTable){.raygenRecord=base,
+  CUDA(cuMemAlloc(&base,count*stride));
+  p->sbt=(OptixShaderBindingTable){.raygenRecord=base,
     .missRecordBase=base+stride,.missRecordStrideInBytes=stride,.missRecordCount=1,
-    .hitgroupRecordBase=base+2*stride,.hitgroupRecordStrideInBytes=stride,.hitgroupRecordCount=1};
-  CUDA(cuMemcpyHtoD(base,records,sizeof records));
+    .hitgroupRecordBase=base+2*stride,.hitgroupRecordStrideInBytes=stride,.hitgroupRecordCount=count-2};
+  CUDA(cuMemcpyHtoD(base,records,count*stride));
   return true;
 }
 
-static void discard_pipeline(void) {
-  if (gpu.sbt.raygenRecord) cuMemFree(gpu.sbt.raygenRecord);
-  if (gpu.pipeline) gpu.api.optixPipelineDestroy(gpu.pipeline);
-  for (unsigned i=0;i<3;i++) if (gpu.groups[i]) gpu.api.optixProgramGroupDestroy(gpu.groups[i]);
-  if (gpu.module) gpu.api.optixModuleDestroy(gpu.module);
-  if (gpu.context) gpu.api.optixDeviceContextDestroy(gpu.context);
-  if (gpu.library) dlclose(gpu.library);
+static void discard_pipeline(Pipeline *p) {
+  if (p->sbt.raygenRecord) cuMemFree(p->sbt.raygenRecord);
+  if (p->pipeline) gpu.api.optixPipelineDestroy(p->pipeline);
+  for (unsigned i=0;i<4;i++) if (p->groups[i]) gpu.api.optixProgramGroupDestroy(p->groups[i]);
+  if (p->module) gpu.api.optixModuleDestroy(p->module);
 }
 
 static bool push_context(Request *r) {
@@ -139,9 +174,9 @@ static bool upload(Request *r,CUdeviceptr *ptr,const void *src,size_t bytes) {
   return true;
 }
 
-static bool build(Request *r,const OptixBuildInput *input,OptixTraversableHandle *handle) {
+static bool build(Request *r,const OptixBuildInput *input,unsigned keys,OptixTraversableHandle *handle) {
   OptixAccelBuildOptions options={.buildFlags=OPTIX_BUILD_FLAG_PREFER_FAST_TRACE,
-    .operation=OPTIX_BUILD_OPERATION_BUILD};
+    .operation=OPTIX_BUILD_OPERATION_BUILD,.motionOptions={.numKeys=keys,.timeEnd=1.f}};
   OptixAccelBufferSizes sizes;
   OPTIX(optixAccelComputeMemoryUsage(gpu.context,&options,input,1,&sizes));
   CUdeviceptr out,tmp;
@@ -153,38 +188,43 @@ static bool build(Request *r,const OptixBuildInput *input,OptixTraversableHandle
   return optix_ok(r,result,"optixAccelBuild") && cuda_ok(r,released,"free BVH scratch");
 }
 
-static bool hierarchy(Request *r,const RtFrame *f,RtLaunch *d,OptixInstance *instances,
-                      OptixTraversableHandle *meshes) {
-  const RtLaunch *h=&f->launch;
-  unsigned flags=OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
-  for (unsigned i=0;i<h->count;i++) {
-    const RtDraw *o=h->draws+i;
-    OptixTraversableHandle *gas=meshes+o->mesh;
-    if (!*gas) {
-      const uint32_t *span=h->spans+4*o->mesh;
-      CUdeviceptr vertices=(CUdeviceptr)d->vertices+32ull*span[0];
-      OptixBuildInput triangles={.type=OPTIX_BUILD_INPUT_TYPE_TRIANGLES,.triangleArray={
-        .vertexBuffers=&vertices,.numVertices=span[1],.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3,
-        .vertexStrideInBytes=32,.indexBuffer=(CUdeviceptr)d->indices+4ull*span[2],
-        .indexFormat=OPTIX_INDICES_FORMAT_UNSIGNED_INT3,.numIndexTriplets=span[3]/3,
-        .flags=&flags,.numSbtRecords=1
-      }};
-      if (!build(r,&triangles,gas)) return false;
-    }
-    instances[i]=(OptixInstance){.transform={
-      o->x.x,o->y.x,o->z.x,o->origin.x,
-      o->x.y,o->y.y,o->z.y,o->origin.y,
-      o->x.z,o->y.z,o->z.z,o->origin.z},
-      .instanceId=i,.visibilityMask=o->mask,.traversableHandle=*gas};
-  }
-  CUdeviceptr array;
-  if (!upload(r,&array,instances,h->count*sizeof *instances)) return false;
-  OptixBuildInput top={.type=OPTIX_BUILD_INPUT_TYPE_INSTANCES,
-    .instanceArray={.instances=array,.numInstances=h->count}};
-  OptixTraversableHandle ias;
-  if (!build(r,&top,&ias)) return false;
-  d->tree=ias;
+#include "hierarchy.h"
+
+// The film owns one request and CUDA stream. Workers prepare rays and
+// shade in parallel, taking turns only for the device transfer and launch.
+typedef struct {
+  Request *request;
+  RtLaunch *device;
+  CUdeviceptr params;
+  pthread_mutex_t mutex;
+  bool failed;
+} Batch;
+
+static bool send_rays(Batch *b,const RtRay *rays,RtHit *hits,uint32_t count) {
+  Request *r=b->request;
+  CUDA(cuMemcpyHtoD((CUdeviceptr)b->device->rays,rays,count*sizeof *rays));
+  OPTIX(optixLaunch(r->pass->pipeline,0,b->params,sizeof(RtLaunch),&r->pass->sbt,count,1,1));
+  CUDA(cuStreamSynchronize(0));
+  CUDA(cuMemcpyDtoH(hits,(CUdeviceptr)b->device->hits,count*sizeof *hits));
+  r->rays+=count;
   return true;
+}
+
+static int submit(void *context,const RtRay *rays,RtHit *hits,uint32_t count) {
+  Batch *b=context;
+  Request *r=b->request;
+  pthread_mutex_lock(&b->mutex);
+  bool ok=false;
+  if (!b->failed && count && count<=RtBatchSize &&
+      cuda_ok(r,cuCtxPushCurrent(gpu.cuda),"bind worker context")) {
+    CUcontext previous;
+    ok=send_rays(b,rays,hits,count);
+    CUresult pop=cuCtxPopCurrent(&previous);
+    if (ok) ok=cuda_ok(r,pop,"restore worker context");
+  }
+  b->failed=!ok;
+  pthread_mutex_unlock(&b->mutex);
+  return ok;
 }
 
 static bool launch(Request *r,const RtFrame *f,OptixInstance *instances,OptixTraversableHandle *meshes) {
@@ -196,12 +236,28 @@ static bool launch(Request *r,const RtFrame *f,OptixInstance *instances,OptixTra
     if (!upload(r,&ptr,(src),(bytes))) return false; \
     d.field=(void *)(uintptr_t)ptr; \
   } while (0)
-  BUFFER(vertices,h->vertices,4ull*f->nv);
-  BUFFER(indices,h->indices,4ull*f->ni);
-  BUFFER(spans,h->spans,4ull*f->ns);
-  BUFFER(draws,h->draws,h->count*sizeof(RtDraw));
+  if (f->nv) BUFFER(vertices,h->vertices,4ull*f->nv);
+  if (f->ni) BUFFER(indices,h->indices,4ull*f->ni);
+  if (f->ns) BUFFER(spans,h->spans,4ull*f->ns);
+  if (h->count) BUFFER(draws,h->draws,h->count*sizeof(RtDraw));
+  if (h->image_count) {
+    BUFFER(images,h->images,h->image_count*sizeof(RtImage));
+    BUFFER(texels,h->texels,h->texel_count*sizeof(BsCamVec4));
+  }
+  if (!hierarchy(r,f,&d,instances,meshes)) return false;
+  if (f->shade) {
+    BUFFER(rays,NULL,RtBatchSize*sizeof(RtRay));
+    BUFFER(hits,NULL,RtBatchSize*sizeof(RtHit));
+    if (!upload(r,&ptr,&d,sizeof d)) return false;
+    Batch batch={.request=r,.device=&d,.params=ptr,.mutex=PTHREAD_MUTEX_INITIALIZER};
+    const char *error=f->shade(f->host,submit,&batch);
+    pthread_mutex_destroy(&batch.mutex);
+    if (error && !r->message[0]) snprintf(r->message,r->capacity,"%s",error);
+    return !error;
+  }
+  if (h->motion_count) BUFFER(motion,h->motion,h->motion_count*sizeof(RtMatrix));
   BUFFER(sobol,h->sobol,1024*128*sizeof(uint16_t));
-  BUFFER(energy,h->energy,28*28*2*sizeof(float));
+  BUFFER(energy,h->energy,BS_OPTIX_ENERGY_BYTES);
   if (h->backdrop) BUFFER(backdrop,h->backdrop,pixels*sizeof(BsCamVec4));
   if (sky) {
     BUFFER(sky,h->sky,sky*sizeof(BsCamVec4));
@@ -210,14 +266,19 @@ static bool launch(Request *r,const RtFrame *f,OptixInstance *instances,OptixTra
   BUFFER(output,NULL,pixels*sizeof(BsCamVec4));
   if (h->glossy) BUFFER(glossy,NULL,pixels*sizeof(BsCamVec4));
   if (h->guide) BUFFER(guide,NULL,pixels*sizeof(RtGuide));
+  if (h->media) BUFFER(media,NULL,3*pixels*sizeof(BsCamVec4));
+  if (h->matte) BUFFER(matte,NULL,pixels*sizeof(BsCamVec4));
+  if (h->groups) BUFFER(groups,NULL,8*pixels*sizeof(BsCamVec4));
 #undef BUFFER
-  if (!hierarchy(r,f,&d,instances,meshes)) return false;
   if (!upload(r,&ptr,&d,sizeof d)) return false;
-  OPTIX(optixLaunch(gpu.pipeline,0,ptr,sizeof d,&gpu.sbt,d.width,d.height,1));
+  OPTIX(optixLaunch(r->pass->pipeline,0,ptr,sizeof d,&r->pass->sbt,d.width,d.height,1));
   CUDA(cuStreamSynchronize(0));
   CUDA(cuMemcpyDtoH(h->output,(CUdeviceptr)d.output,pixels*sizeof(BsCamVec4)));
   if (h->glossy) CUDA(cuMemcpyDtoH(h->glossy,(CUdeviceptr)d.glossy,pixels*sizeof(BsCamVec4)));
   if (h->guide) CUDA(cuMemcpyDtoH(h->guide,(CUdeviceptr)d.guide,pixels*sizeof(RtGuide)));
+  if (h->media) CUDA(cuMemcpyDtoH(h->media,(CUdeviceptr)d.media,3*pixels*sizeof(BsCamVec4)));
+  if (h->matte) CUDA(cuMemcpyDtoH(h->matte,(CUdeviceptr)d.matte,pixels*sizeof(BsCamVec4)));
+  if (h->groups) CUDA(cuMemcpyDtoH(h->groups,(CUdeviceptr)d.groups,8*pixels*sizeof(BsCamVec4)));
   return true;
 }
 
@@ -226,18 +287,23 @@ int pt_optix_render(uint64_t abi,const RtFrame *f,char *message,size_t capacity)
     snprintf(message,capacity,"OptiX module ABI mismatch, rebuild with scripts/build-optix.sh");
     return 0;
   }
-  Request request={.message=message,.capacity=capacity,.limit=f->ns/4+16};
+  message[0]=0;
+  Request request={.message=message,.capacity=capacity,.limit=f->ns/4+2ull*f->instance_count+48};
   Request *r=&request;
-  OptixInstance *instances=calloc(f->launch.count,sizeof *instances);
-  OptixTraversableHandle *meshes=calloc(f->ns/4,sizeof *meshes);
+  OptixInstance *instances=calloc(f->instance_count,sizeof *instances);
+  OptixTraversableHandle *meshes=calloc(f->ns/4+1,sizeof *meshes);
   r->buffers=calloc(r->limit,sizeof *r->buffers);
   bool ok=false;
   pthread_mutex_lock(&lock);
   if (!instances || !meshes || !r->buffers) snprintf(message,capacity,"cannot allocate OptiX hierarchy");
   else if (push_context(r)) {
     CUcontext previous;
-    if (!gpu.pipeline && !pipeline(r)) {
-      discard_pipeline();
+    r->pass=rigid_scene(f) ? &gpu.rigid : &gpu.general;
+    if (!r->pass->pipeline && !pipeline(r)) {
+      discard_pipeline(&gpu.rigid);
+      discard_pipeline(&gpu.general);
+      if (gpu.context) gpu.api.optixDeviceContextDestroy(gpu.context);
+      if (gpu.library) dlclose(gpu.library);
       cuCtxPopCurrent(&previous);
       cuDevicePrimaryCtxRelease(gpu.device);
       gpu=(Driver){0};
@@ -246,7 +312,10 @@ int pt_optix_render(uint64_t abi,const RtFrame *f,char *message,size_t capacity)
       while (r->allocated) cuMemFree(r->buffers[--r->allocated]);
       CUresult pop=cuCtxPopCurrent(&previous);
       if (ok) ok=cuda_ok(r,pop,"restore CUDA context");
-      if (ok) snprintf(message,capacity,"%s, OptiX %d",gpu.name,OPTIX_VERSION);
+      if (ok && f->shade) snprintf(message,capacity,"%s, OptiX %d, batched %llu rays, host shading",
+          gpu.name,OPTIX_VERSION,(unsigned long long)r->rays);
+      else if (ok) snprintf(message,capacity,"%s, OptiX %d, device shading%s",gpu.name,OPTIX_VERSION,
+                            r->pass==&gpu.rigid ? " (rigid)" : "");
     }
   }
   pthread_mutex_unlock(&lock);

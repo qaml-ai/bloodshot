@@ -269,7 +269,7 @@ priv fn probe_env_item(it: ProbeEnvItem) -> str {
     "${head}${mid},\"description\":${std.json.encode(it.desc)}}"
 }
 
-priv fn probe_env_json() -> str {
+priv fn probe_env_items() -> Vec<str> {
     let items: Vec<str> = [
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_SPP", values: "1..1024", def_val: "unset", scope: "pathtrace",
@@ -369,6 +369,10 @@ priv fn probe_env_json() -> str {
             desc: "Selects Linux path-tracer backend.",
         }),
         probe_env_item(ProbeEnvItem {
+            name: "BLOODSHOT_OPTIX_LIB", values: "absolute path", def_val: "libbloodshot_optix.so", scope: "linux",
+            desc: "Loads the optional NVIDIA OptiX module built with scripts/build-optix.sh.",
+        }),
+        probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_WGPU_BACKEND", values: "auto|vulkan|d3d12", def_val: "auto", scope: "windows",
             desc: "Selects Windows wgpu backend (case-insensitive; auto prefers Vulkan over D3D12).",
         }),
@@ -417,6 +421,11 @@ priv fn probe_env_json() -> str {
             desc: "Enables optional codec checks in gpu_optics_tests.",
         }),
     ]
+    items
+}
+
+priv fn probe_env_json() -> str {
+    let items = probe_env_items()
     let o: str = "["
     for i in 0..items.len() {
         if i > 0 { o.push(",") }
@@ -431,4 +440,6 @@ test "probe.env: documents BLOODSHOT_WGPU_BACKEND and decodes as JSON list" {
     assert std.json.decode<std.json.Value>(env_json)? is std.json.Value.List { .. }
     assert env_json.contains("\"BLOODSHOT_WGPU_BACKEND\"")
     assert env_json.contains("\"auto|vulkan|d3d12\"")
+    assert env_json.contains("\"auto|cpu|optix|wgpu\"")
+    assert env_json.contains("\"BLOODSHOT_OPTIX_LIB\"")
 }

@@ -513,11 +513,12 @@ extern uint64_t bloodshot_cinema_post_slice(uint8_t *, uint64_t, uint32_t,
                                                uint32_t, const float *,
                                                uint64_t, uint32_t);
 
-// On GB10, round-tripping the shutter through the UI texture and its reused
-// readback buffer occasionally returned 128-byte spans of the prior frame.
-// The final dispatch already packed BGRA8. Map a fresh copy of that buffer
-// directly, just as the deep readback reads the shutter's float buffer.
+// On GB10 two independent copies of the same packed shutter occasionally
+// disagreed at the start of the frame when the UI submission was still in
+// flight. Drain the producer first, then map a private copy of its BGRA8
+// output. The shutter has already applied the film's grade.
 static uint64_t read_shutter(uint8_t *out) {
+  wgpuDevicePoll(gpu.device, true, NULL);
   size_t pitch = 4ull * frame.params.stride, row = 4ull * frame.w;
   size_t size = pitch * frame.h;
   uint8_t *pixels = pitch == row ? out : malloc(size);

@@ -1,17 +1,23 @@
 // Two sides of the optional module. Blood builds the loader only. The
 // standalone build links the NVIDIA driver and embeds the device code.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "packet.h"
 #ifdef BLOODSHOT_OPTIX_MODULE
 #include "driver.h"
 #else
 #include "../transport.h"
-#include "../maps.h"
+#include "texture.h"
+#include "geometry.h"
+#include "queue.h"
 #include <dlfcn.h>
 #include <stdio.h>
 #include <pthread.h>
 
 static_assert(sizeof(V)==sizeof(BsCamVec4) && sizeof(V4)==sizeof(BsCamVec4));
 static_assert(sizeof(Guide)==sizeof(RtGuide) && offsetof(Guide,z)==offsetof(RtGuide,z));
+static_assert(sizeof(PtMedia)==3*sizeof(BsCamVec4) && sizeof(PtLightGroups)==8*sizeof(BsCamVec4));
 static_assert(NetAxes==128 && Primary==1 && Shadow==2 && Indirect==4);
 
 static pthread_once_t once=PTHREAD_ONCE_INIT;
@@ -34,58 +40,63 @@ static void load(void) {
 }
 
 static bool white(V v) { return v.x==1 && v.y==1 && v.z==1; }
-static const char *unsupported(const Exposure *e) {
+// Both transports use the same OptiX hierarchy. Keep the specialized
+// estimators and multi-output paths in the reference integrator, yielding
+// only at the shared intersection boundary (queue.h).
+static bool shared_transport(const Exposure *e) {
   const World *w=e->world;
   const float *c=w->c;
-  if (w->count>0xffffffu) return "Scene3D exceeds OptiX instance ID range";
-  if (!w->count || w->spheres || w->mediums || w->alpha || w->holdout || w->reveal ||
-      w->panes || w->glass || w->bank->grooms || w->fire || w->light_tree)
-    return "Scene3D needs opaque triangle meshes without volumes or light trees on OptiX";
-  if (e->media || e->matte || e->groups || e->budget || c[BS_CAM_HISTORY_COUNT] ||
+  if (w->spheres || w->mediums || w->holdout || w->reveal || w->panes ||
+      w->bank->grooms || w->fire || w->light_tree || w->nested_prio) return true;
+  if (w->glass && !w->dispersion && c[BS_CAM_DENOISE_PASSES]>0 &&
+      c[BS_CAM_FIREFLY_LIMIT]>0 && c[BS_CAM_BOUNCES]>=4) return true;
+  if (e->budget || c[BS_CAM_HISTORY_COUNT] ||
       c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_DI_CANDIDATES] ||
       c[BS_CAM_PHOTONS] || c[BS_CAM_PROBE_ITERS] || c[BS_CAM_IN_FILTER_GLOSSY] ||
-      c[BS_CAM_OPAQUE_SPP] || c[BS_CAM_IN_EDGE_SPP])
-    return "Scene3D sampling settings or AOV unsupported on OptiX";
-  if (w->dome && c[BS_CAM_HDRI_SOURCE]!=floorf(c[BS_CAM_HDRI_SOURCE]))
-    return "Scene3D bilinear environment unsupported on OptiX";
+      c[BS_CAM_OPAQUE_SPP] || c[BS_CAM_IN_EDGE_SPP]) return true;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     const Material *m=&o->m;
-    if (o->moves || o->canopy || (w->bank->meshes[o->mesh].span.count&~CountMask))
-      return "Scene3D mesh motion, groom or paint unsupported on OptiX";
+    unsigned flags=w->bank->meshes[o->mesh].span.count;
+    if (o->canopy || (flags&GroomBit) || (o->moves && m->finish.w!=BS_DRAW_INSTANCE) ||
+        ((flags&PaintBit) && (o->moves || (flags&MotionBit)))) return true;
     if (m->finish.w==BS_DRAW_DIRECTIONAL) continue;
     if (m->finish.w==BS_DRAW_POINT_LIGHT) {
-      if (pt_lamp_ignore(m) || m->lamp.y || m->lamp.z)
-        return "Scene3D grouped, IES or finite-radius point light unsupported on OptiX";
+      if (pt_lamp_ignore(m)) return true;
       continue;
     }
-    if (m->finish.w==BS_DRAW_SOFTBOX || m->finish.w==BS_DRAW_STUDIO_LIGHT) {
-      if (pt_lamp_ignore(m) || pt_lamp_specular_scale(m)!=1)
-        return "Scene3D shadow groups or scaled specular lights unsupported on OptiX";
+    if (m->finish.w==BS_DRAW_SOFTBOX || m->finish.w==BS_DRAW_STUDIO_LIGHT ||
+        m->finish.w==BS_DRAW_SPOT || m->finish.w==BS_DRAW_DIFFUSER || m->finish.w==BS_DRAW_SILK) {
+      if (pt_lamp_ignore(m) || pt_lamp_specular_scale(m)!=1) return true;
       continue;
     }
-    if (m->finish.w!=BS_DRAW_INSTANCE) return "Scene3D draw kind unsupported on OptiX";
-    if (o->ext || m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
-        m->scatter.w || m->aux_maps.x || m->aux_maps.y || m->aux_maps.z ||
-        m->finish.y || m->x.w || m->z.w || m->detail.w || m->lamp.x || m->lamp.z ||
-        m->close_z.w || peak(m->media.xyz)>0 || m->cone.w==6 || m->optic.x || m->film.x ||
-        m->fuzz.w || m->surface.y || !white(m->spec_tint.xyz) ||
-        (m->finish.x && !white(m->coat.xyz)))
-      return "Scene3D material unsupported on OptiX (requires untextured isotropic opaque OpenPBR)";
+    if (m->finish.w!=BS_DRAW_INSTANCE) return true;
+    if (m->medium.w>1.f && (pt_scatter_rate(m)>0 || peak(m->scatter.xyz)>0 ||
+        peak(m->emit.xyz)>0 || (m->media.w>0 && c[BS_CAM_SPLIT_GLASS]))) return true;
+    // Procedural pooling and a flooded normal map share the relief field.
+    if (m->x.w && (!m->y.w || m->maps.y)) return true;
+    // pt_mediums_attach has already removed inert null boundaries. A
+    // zero-density medium must not change which shader evaluates the shell.
+    const BsMatExt *ext=o->ext;
+    if (ext && (ext->present_bits || ext->weather_flags || ext->specular_aa ||
+                ext->weave_warp || ext->sheer || ext->fiber_tt)) return true;
+    if (m->scatter.w || m->aux_maps.z || m->finish.y || m->z.w ||
+        m->detail.w || m->lamp.x || m->lamp.z || m->close_z.w || peak(m->media.xyz)>0 ||
+        m->cone.w==6 || m->film.x || m->fuzz.w || m->surface.y || !white(m->spec_tint.xyz) ||
+        (m->finish.x && !white(m->coat.xyz))) return true;
   }
-  return NULL;
+  return false;
 }
 static BsCamVec4 vector(V v) { return (BsCamVec4){v.x,v.y,v.z,0}; }
 
 const char *pt_optix(Exposure *e,bool force,bool *active) {
   const World *w=e->world;
   const Bank *b=w->bank;
-  const char *reason=unsupported(e);
-  if (reason) return force ? reason : NULL;
   pthread_once(&once,load);
   if (!render) return force ? unavailable : NULL;
 
-  RtDraw *draws=calloc(w->count,sizeof *draws);
+  bool shared=shared_transport(e);
+  RtDraw *draws=calloc(w->count ? w->count : 1,sizeof *draws);
   if (!draws) return "cannot allocate OptiX draws";
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
@@ -98,9 +109,12 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
       .base_ior=m->film.w,.coat=m->finish.x,.coat_rough=m->optic.y,.coat_ior=m->coat.w,
       .cone={m->cone.x,m->cone.y,m->cone.z,m->cone.w},
       .specular=m->finish.w==BS_DRAW_INSTANCE ? m->surface.z : pt_lamp_specular_scale(m),
-      .mesh=o->mesh,.mask=o->mask,.kind=m->finish.w,.area=o->area,.pmf=o->pmf,.cdf=o->cdf,
+      .mesh=o->mesh,.mask=o->mask,.kind=(uint32_t)(int)m->finish.w,.area=o->area,.pmf=o->pmf,.cdf=o->cdf,
       .one_sided=m->finish.w==BS_DRAW_STUDIO_LIGHT && m->cone.x>0,
-      .light=j<w->light_count ? w->lights[j] : 0
+      .group=pt_light_group(m),.matte=o->ext ? o->ext->matte_group : 0,
+      .light=j<w->light_count ? w->lights[j] : 0,.maps=rt_maps(m),
+      .material={{m->medium.x,m->medium.y,m->medium.z,m->medium.w},
+                 m->lamp.w,m->lamp.y,m->media.w,m->optic.x,m->optic.z}
     };
   }
   size_t bytes;
@@ -108,6 +122,7 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
     .width=e->width,.height=e->height,.count=w->count,.lights=w->light_count,.white=(e->control&White)!=0,
     .vertices=b->vertices,.indices=b->indices,.spans=b->spans,.draws=draws,
     .sobol=&pt_sobol[0][0],.energy=pt_energy(&bytes),.backdrop=(const void *)e->backdrop,
+    .media=(void *)e->media,.matte=(void *)e->matte,.groups=(void *)e->groups,
     .output=(void *)e->output,.glossy=(void *)e->glossy,.guide=(void *)e->guide
   }};
   memcpy(&f.launch.camera,w->c,sizeof(BsCamera));
@@ -119,14 +134,34 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
     f.launch.sky_pick=w->env_p;
   }
   static _Thread_local char message[1024];
-  int ok=render(BS_OPTIX_ABI,&f,message,sizeof message);
+  RtGeometry geometry={0};
+  const char *error=geometry_packet(w,&f,&geometry,draws);
+  if (!error && bytes!=BS_OPTIX_ENERGY_BYTES) error="unexpected GGX table dimensions";
+  if (!error) error=rt_textures(w,&f.launch,shared);
+  if (shared) {
+    f.shade=shade;
+    f.host=e;
+    e->roi_x=e->roi_y=0;
+    e->roi_w=e->width;
+    e->roi_h=e->height;
+    e->cropped=false;
+  }
+  int ok=!error && render(BS_OPTIX_ABI,&f,message,sizeof message);
+  geometry_release(&geometry);
+  free((void *)f.launch.images);
+  free((void *)f.launch.texels);
   free(draws);
+  if (error) return error;
   if (!ok) return message;
   if (getenv("BLOODSHOT_GPU_INFO"))
     fprintf(stderr,"trace: optix %ux%u, %.0f spp, %.0f bounces, %u instances, %s\n",
-            e->width,e->height,w->c[BS_CAM_SPP],w->c[BS_CAM_BOUNCES],w->count,message);
+            e->width,e->height,w->c[BS_CAM_SPP],w->c[BS_CAM_BOUNCES],f.instance_count,message);
   *active=true;
-  e->has_glossy=e->glossy!=NULL;
+  if (!shared) {
+    e->has_glossy=e->glossy!=NULL;
+    e->has_matte=e->matte!=NULL;
+    e->has_groups=e->groups!=NULL;
+  }
   return NULL;
 }
 #endif

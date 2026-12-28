@@ -169,15 +169,21 @@ test "bloodshot.verify: scene3d_metal_only_bits flags word-26 triplanar_scale an
     s.mat_exts.data[58] = 0x0000_00FFu32
     assert scene3d_metal_only_bits(s) == SKIP_MAT_EXT_OTHER
 
-    // Non-macOS lens omission sets `lens_skipped` without pushing DRAW_KIND_LENS,
-    // stays quiet after `params.clear()`, and resets cleanly on the next `begin`.
+    // Windows omits the record. Linux and macOS retain it in the packet.
+    // All three reset the advisory on the next frame.
     let lens_cam = Camera3D { cats_eye: 0.4, ..cam }
     let q = Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 }
-    for os in [0u8, 2u8] {
+    for os in [0u8, 1u8, 2u8] {
         let sn = Scene3D {}
         sn.begin(cam, q)
         scene3d_record_lens(mut sn, lens_cam, q, os)
-        assert sn.params.len() == CAM_WORDS && sn.lens_skipped
+        if os == 2u8 {
+            assert sn.params.len() == CAM_WORDS && sn.lens_skipped
+        } else {
+            assert sn.params.len() == CAM_WORDS + INST_WORDS && !sn.lens_skipped
+            assert sn.params[CAM_WORDS + INST_KIND] == DRAW_KIND_LENS
+            assert sn.params[CAM_WORDS + INST_CTL] == 0.4
+        }
         assert scene3d_metal_only_bits(sn) == SKIP_LENS
         sn.params.clear()
         assert scene3d_metal_only_bits(sn) == 0u32
@@ -287,11 +293,20 @@ test "bloodshot.verify: Scene3D CPU lint mirrors kind, binding, SSS, and diffuse
     dt_pos.params[b + INST_IOR] = 1.5
     expect_ext_reject(dt_pos, "cannot combine with ior=")
 
-    // DRAW_KIND_LENS allows negative shift_x on macOS (GPU zeroes cone/lamp before validation).
+    // Lens controls are independent of material cone and lamp ranges.
     let sl = fresh_record_scene(DRAW_KIND_LENS)
+    sl.params[b + INST_CTL + 1] = 1.0
     sl.params[b + INST_CTL + 4] = -0.5
-    if std.os.target_os() == 1u8 {
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
         assert scene_mat_err(sl) is .None
+        for (slot, bad) in [(0u64, 1.51f32), (1u64, 0.99f32), (2u64, -1.41f32),
+                          (3u64, 1.41f32), (4u64, -1.01f32), (5u64, 1.01f32)] {
+            expect_slot_reject(mut sl, b + INST_CTL + slot, bad, "invalid Scene3D lens")
+        }
+        sl.instance(MeshId { index: 0u32 }, Transform3D {}, Material3D {})
+        sl.params[b + INST_WORDS + INST_KIND] = DRAW_KIND_LENS
+        sl.params[b + INST_WORDS + INST_CTL + 1] = 1.0
+        expect_ext_reject(sl, "invalid Scene3D lens")
     } else {
         expect_ext_reject(sl, "kind=")
     }

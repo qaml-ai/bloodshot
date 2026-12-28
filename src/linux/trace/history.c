@@ -67,8 +67,8 @@ static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool
     }
   }
   const float *p=e.world->c;
-  slot->lens=pt_lens(p,.5f);
-  e.lens=pt_lens(p,0);
+  slot->lens=pt_lens(e.world,.5f);
+  e.lens=pt_lens(e.world,0);
   e.output=slot->raw; e.guide=slot->guide;
   Merge pin={.e=&e,.current=slot};
   bs_rows(e.height,pt_guide_row,&pin);

@@ -431,11 +431,19 @@ test "bloodshot.aether: non-coupled plume receives HDRI sky fill, warm ground_al
 }
 
 test "bloodshot.aether: oriented exclusion boxes carve Plume3D interior (up to 16) and reject 17th" {
-    if std.os.target_os() != 1u8 { return }
     provide { Host } {
-        let base = Plume3D {
-            resolution: 48u32, soot: 4.0, seed: 11u64
-            ..Plume3D.dust(v3(0.0, 0.25, 0.0), 0.48, 1.8, 0.65)
+        // Metal exercises Aether dust. Linux uses the same optical mask with
+        // the classic single-scatter thermal solver.
+        let base = if std.os.target_os() == 1u8 {
+            Plume3D {
+                resolution: 48u32, soot: 4.0, seed: 11u64
+                ..Plume3D.dust(v3(0.0, 0.25, 0.0), 0.48, 1.8, 0.65)
+            }
+        } else {
+            Plume3D {
+                base: v3(0.0, 0.25, 0.0), radius: 0.48, height: 1.8, age_s: 0.65
+                soot: 4.0, resolution: 48u32, render: .SingleScatter, radiance: v3(6.0, 4.0, 2.0)
+            }
         }
         // Full-domain rotated (upside-down) exclusion box zeroes the entire plume against the black backdrop.
         let flipped = Transform3D.at(v3(0.0, 1.2, 0.0)).rotated_about(v3(0.0, 0.0, 1.0), 2.7)

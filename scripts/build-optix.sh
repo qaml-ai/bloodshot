@@ -17,7 +17,7 @@ trap 'rm -f "$work/trace.ptx" "$work/libbloodshot_optix.so"; rmdir "$work"' EXIT
   "$src/trace.cu.inc" -o "$work/trace.ptx"
 "${BLOOD_CC:-clang}" -std=c23 -O3 -Wall -Wextra -Werror -fPIC -shared -DBLOODSHOT_OPTIX_MODULE \
   -isystem "$cuda/include" -isystem "$sdk/include" --embed-dir="$work" \
-  "$src/backend.c" -L"$cuda/lib64/stubs" -lcuda -ldl -pthread -Wl,-z,defs \
+  "$src/backend.c" -L"$cuda/lib64/stubs" -lcuda -ldl -lm -pthread -Wl,-z,defs \
   -o "$work/libbloodshot_optix.so"
 mv -f "$work/libbloodshot_optix.so" "$out/"
 printf 'export BLOODSHOT_OPTIX_LIB=%q\n' "$out/libbloodshot_optix.so"

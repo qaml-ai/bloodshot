@@ -487,8 +487,8 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
     const char *failure=pt_optix(e,optix,active);
     s->optix=*active;
     if (optix || *active) return failure;
-    // Missing module or unsupported packet continues through normal wgpu
-    // selection. A failed launch is retried from scratch on the CPU.
+    // A missing module preserves normal wgpu selection. On a setup or
+    // launch error restart the exposure with the reference tracer.
     if (failure) { note_cpu_fallback("OptiX",failure); return NULL; }
   }
 #else

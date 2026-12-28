@@ -490,6 +490,7 @@ static V medium_direct(const World *w, uint32_t box, V p, PhaseLobe lobe, V u, f
   if (light.star) tau *= pt_coronal_T(&light.star->m, (Ray){p, light.direction}, light.length, seed + 4u);
   if (haze(w->c)) tau *= pt_air(w->c, p, light.direction, light.length, seed + 3u);
   if (w->fire) tau *= pt_soot(w, p, light.direction, light.length, time, uniform(seed ^ 0x13af7u));
+  if (w->cryo) tau *= expf(-pt_cryo_tau(w, p, light.direction, light.length));
   if (group_out) *group_out = light.group;
   return tau * light.radiance * (pv * balance / light.pdf);
 }

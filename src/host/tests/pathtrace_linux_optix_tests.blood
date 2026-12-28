@@ -1,5 +1,5 @@
 /// Force driver selection in isolated processes. The missing-module and
-/// unsupported-surface cases also run on a Linux host without NVIDIA.
+/// automatic fallback cases also run on a Linux host without NVIDIA.
 namespace bloodshot
 
 priv fn optix_panel(shift: f32, anisotropy: f32) -> Vec<f32> needs { Host } fails { Error } {
@@ -49,13 +49,28 @@ priv fn optix_readback() needs { Host, ui.WindowHost } fails { Error } {
     if failure is .Some(e) { fail e }
 }
 
-priv fn optix_child(role: str) needs { Host } fails { Error } {
-    if role == "missing" || role == "material" {
-        let expected = if role == "missing" { "OptiX module unavailable" } else { "material unsupported on OptiX" }
+priv fn optix_child(role: str) needs { Host, std.sys.Stdio } fails { Error } {
+    if role == "transport" {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let ball = g.add(Mesh3D.sphere(0.55, 2))
+        let s = linux_light_tree_mixed_scene(panel, ball, 16u32, 21u64, true)
+        let first = trace_size(g, s, 24u32, 24u32)?
+        assert linux_light_tree_mean_luma(first.view_of()) > 0.01
+        linux_medium_run_all()?
+        linux_mat_ext_run_all()?
+        linux_masks_run_all()?
+        linux_cloth_run_all()?
+        linux_sheer_run_all()?
+        let replay = trace_size(g, s, 24u32, 24u32)?
+        assert linux_light_tree_bits_eq(first.view_of(), replay.view_of())
+        return
+    }
+    if role == "missing" {
         let rejected = try {
-            let _ = optix_panel(0.0, if role == "missing" { 0.0f32 } else { 0.5f32 })?
+            let _ = optix_panel(0.0, 0.5)?
             false
-        } catch { Error { detail, .. } => detail.contains(expected) }
+        } catch { Error { detail, .. } => detail.contains("OptiX module unavailable") }
         assert rejected
         return
     }
@@ -72,7 +87,10 @@ priv fn optix_child(role: str) needs { Host } fails { Error } {
         }
     }
     for i in 0..a.len() { assert a[i] == replay[i] }
-    if role == "hardware" {
+    if role == "hardware" || role == "reference" {
+        optix_check_maps()?
+        optix_check_material()?
+        optix_check_geometry()?
         // Force a real shadow ray with a camera-hidden occluder, and
         // exercise directional sampling beside a point emitter.
         assert practical_card(1.0, v3(0.0, 0.0, -1.0), 0u8, false)?.length() < 0.00001
@@ -86,7 +104,7 @@ priv fn optix_child(role: str) needs { Host } fails { Error } {
 }
 
 priv fn optix_spawn(role: str, mode: str, library: str) -> str
-    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let pairs: Vec<(str, str)> = [
         ("BLOODSHOT_OPTIX_ROLE", role.clone()), ("BLOODSHOT_TRACE", mode.clone()),
         ("BLOODSHOT_OPTIX_LIB", library.clone()), ("BLOODSHOT_GPU_INFO", "1"),
@@ -97,18 +115,19 @@ priv fn optix_spawn(role: str, mode: str, library: str) -> str
     }
     if role == "no_device" { pairs.push(("CUDA_VISIBLE_DEVICES", "-1")) }
     let out = reexec_self_with_env(
-        ["BLOODSHOT_SPP", "BLOODSHOT_BOUNCES", "BLOODSHOT_ADAPTIVE_ERROR", "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV"],
+        ["BLOODSHOT_LIGHT_TREE", "BLOODSHOT_SPP", "BLOODSHOT_BOUNCES", "BLOODSHOT_ADAPTIVE_ERROR", "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV"],
         pairs.view_of(),
     )?
     if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
-        fail err(ErrorKind.Host, "OptiX $role ($mode) failed: ${out.stdout} ${out.stderr}")
+        std.sys.Stdio.eprintln("OptiX $role ($mode) failed: ${out.stdout} ${out.stderr}")
+        fail err(ErrorKind.Host, "OptiX child failed")
     }
     out.stderr
 }
 
 test "bloodshot.gpu: Linux OptiX selection, secondary rays and replay" {
     if std.os.target_os() != 0u8 { return }
-    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         if std.sys.Env.var("BLOODSHOT_OPTIX_ROLE") is .Some(role) {
             if role == "readback" {
                 provide { ui.WindowHost } { optix_readback()? }
@@ -117,14 +136,60 @@ test "bloodshot.gpu: Linux OptiX selection, secondary rays and replay" {
         }
         let absent = "/nonexistent-bloodshot-optix.so"
         let _ = optix_spawn("missing", "optix", absent)?
-        let _ = optix_spawn("material", "optix", absent)?
         assert optix_spawn("fallback", "auto", absent)?.contains("trace: CPU (no hardware GPU adapter")
         if std.sys.Env.var("BLOODSHOT_OPTIX_LIB") is .Some(library) {
-            assert optix_spawn("hardware", "optix", library)?.contains("trace: optix 8x8")
+            let log = optix_spawn("hardware", "optix", library)?
+            assert log.contains("trace: optix 8x8") && log.contains("device shading")
+            assert log.contains("batched ") && log.contains("rays, host shading")
+            let transport = optix_spawn("transport", "optix", library)?
+            assert transport.contains("rays, host shading") && !transport.contains("trace: CPU")
             assert optix_spawn("hardware", "auto", library)?.contains("trace: optix 8x8")
             assert optix_spawn("readback", "optix", library)?.contains("trace: optix 130x72")
             assert optix_spawn("no_device", "auto", library)?.contains("trace: CPU (OptiX:")
             assert !optix_spawn("reference", "cpu", library)?.contains("trace: optix")
+        }
+    }
+}
+
+test "bloodshot.gpu: Linux OptiX guide and volume EXRs preserve the beauty pass" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if std.sys.Env.var("BLOODSHOT_LINUX_AOV_ROLE") is .Some(role) {
+            if role == "slab" || role == "slab_plates" {
+                let image = optix_absorption()?
+                linux_aov_write_floats("target/optix_glass/$role.bin", image.view_of())?
+                return
+            }
+            assert linux_aov_run_child(role)?
+            return
+        }
+        if std.sys.Env.var("BLOODSHOT_OPTIX_LIB").is_some() {
+            linux_aov_check_backend("optix")?
+            linux_aov_check_media_backend("optix", true)?
+        }
+        // Exercise the same glass and AOV contract on CPU-only Linux, too.
+        let mode = if std.sys.Env.var("BLOODSHOT_OPTIX_LIB").is_some() { "optix" } else { "cpu" }
+        let base = "target/optix_glass"
+        let _ = linux_aov_remove_dir(base)
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = linux_aov_remove_dir(base) }
+        let _ = linux_aov_spawn(LinuxTraceChild { role: "slab", trace_mode: mode.clone() })?
+        let log = linux_aov_spawn(LinuxTraceChild {
+            role: "slab_plates", trace_mode: mode.clone(), dir: base.clone(),
+            filter: "depth,albedo,group3", gpu_info: true,
+        })?
+        if mode == "optix" { assert log.contains("device shading") }
+        let plain = light_group_read_f32s("$base/slab.bin")?
+        let plates = light_group_read_f32s("$base/slab_plates.bin")?
+        assert linux_light_tree_bits_eq(plain.view_of(), plates.view_of())
+        // Only the panel behind the dispersive slab emits. Its group
+        // should carry the entire beauty image within HALF precision.
+        let group = decode_exr_rgba("$base/f37_group3.exr")?
+        for i in 0..64u64 {
+            for c in 0..3u64 {
+                let k = 4 * i + c
+                assert (group.rgba[k] - plain[k]).abs() < 0.001
+            }
         }
     }
 }

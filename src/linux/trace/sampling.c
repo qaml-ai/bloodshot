@@ -77,7 +77,8 @@ static V right(V f,float roll) {
   r=dot(r,r)>1.e-12f ? unit(r) : v3(1,0,0);
   return roll ? cosf(roll*RAD)*r-sinf(roll*RAD)*cross(r,f) : r;
 }
-Lens pt_lens(const float *c,float t) {
+Lens pt_lens(const World *world,float t) {
+  const float *c=world->c;
   if (!c[BS_CAM_CLOSE_TAN_HALF_FOV]) t=0;
   V e=mix(load3(c+BS_CAM_EYE_X),load3(c+BS_CAM_CLOSE_EYE_X),t);
   V f=unit(mix(load3(c+BS_CAM_TARGET_X),load3(c+BS_CAM_CLOSE_TARGET_X),t)-e);
@@ -92,17 +93,46 @@ Lens pt_lens(const float *c,float t) {
     }
   }
   return (Lens){e,f,r,cross(r,f),lerp(c[BS_CAM_TAN_HALF_FOV],c[BS_CAM_CLOSE_TAN_HALF_FOV],t),
-      lerp(c[BS_CAM_FOCUS],c[BS_CAM_CLOSE_FOCUS],t),lerp(c[BS_CAM_LENS_RADIUS],c[BS_CAM_CLOSE_LENS_RADIUS],t)};
+      lerp(c[BS_CAM_FOCUS],c[BS_CAM_CLOSE_FOCUS],t),lerp(c[BS_CAM_LENS_RADIUS],c[BS_CAM_CLOSE_LENS_RADIUS],t),
+      world->shift};
 }
-Ray pt_pupil(Lens l,const float *c,V d,Net n) {
-  float a=draw(n,2),b=draw(n,3),blades=c[BS_CAM_BLADES];
+static V2 aperture(const float *c,float a,float b) {
+  float blades=c[BS_CAM_BLADES];
+  if (blades<3) return disk(a,b);
+  float k=a*blades,r=floorf(k)/blades+c[BS_CAM_BLADE_ANGLE_DEG]/360;
+  V2 q=disk(r,1);
+  return (q+(disk(r+1/blades,1)-q)*(k-floorf(k)))*sqrtf(b);
+}
+V2 pt_aperture(const float *c,Net n) {
+  return aperture(c,draw(n,2),draw(n,3));
+}
+Ray pt_pupil(Lens l,const World *w,V d,V2 stop,Net n,float *flux) {
   V2 p;
-  if (blades<3) p=disk(a,b);
-  else {
-    float k=a*blades,r=floorf(k)/blades+c[BS_CAM_BLADE_ANGLE_DEG]/360;
-    V2 q=disk(r,1);
-    p=(q+(disk(r+1/blades,1)-q)*(k-floorf(k)))*sqrtf(b);
+  if (w->pupil.x>0) {
+    // As in Metal's through_pupil, sample the intersection of the two
+    // stops with the same two dimensions. The sector area weights flux.
+    V2 rim=aperture(w->c,draw(n,2),1);
+    float radius=sqrtf(draw(n,3)),rr=sq(stop.x)+sq(stop.y);
+    float b=rim.x*stop.x+rim.y*stop.y,t;
+    if (w->c[BS_CAM_BLADES]<3) {
+      b=.5f*fabsf(b);
+      t=sqrtf(1-.25f*rr+b*b)-b;
+      p=rim*(radius*t)-.5f*stop;
+    } else {
+      float a=sq(rim.x)+sq(rim.y);
+      t=lo(1,(sqrtf(b*b+a*(1-rr))-b)/a);
+      p=rim*(radius*t);
+    }
+    *flux=t*t;
+  } else {
+    p=pt_aperture(w->c,n);
   }
+  p.x*=w->pupil.y;
   V offset=(l.right*p.x+l.up*p.y)*l.radius;
-  return (Ray){l.eye+offset,unit(d*l.focus-offset)};
+  // Multiply through by the focal plane denominator to keep the ray
+  // finite even at grazing incidence.
+  float k=1.f;
+  if (w->pupil.z || w->pupil.w)
+    k-=dot(d,l.right)*w->pupil.z+dot(d,l.up)*w->pupil.w;
+  return (Ray){l.eye+offset,unit(d*l.focus-offset*k)};
 }

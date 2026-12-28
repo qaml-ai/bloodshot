@@ -219,6 +219,28 @@ static inline bool instances(const World *w,Ray r,float time,float start,uint32_
   return false;
 }
 Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) {
+  if (w->intersect) {
+    Hit h=w->intersect(r,time,mask,start,end,&cov_key);
+    // OptiX chooses the visible primitive. Interpolate its moving geometry
+    // in the same shear frame as the reference shader. This keeps painted UVs
+    // and depth stable when a transform and a vertex plane both move.
+    if (h.id<w->count) {
+      const Object *o=w->objects+h.id;
+      const Mesh *mesh=o->canopy ? o->canopy : w->bank->meshes+o->mesh;
+      Span span=mesh->span;
+      if (o->moves || (span.count&MotionBit)) {
+        Pose p=at_time(o,time);
+        Axes inv=o->moves ? dual(p.b) : o->dual;
+        Ray local={project(inv,r.o-p.o),project(inv,r.d)};
+        const uint32_t *ix=w->bank->indices+span.index+3*h.tri;
+        const float *v=mesh->posed ? mesh->posed : w->bank->vertices+8*span.start;
+        tri_hit_wt(shear_ray(local),vertex(v+8*ix[0],span.count,time),
+                  vertex(v+8*ix[1],span.count,time),vertex(v+8*ix[2],span.count,time),
+                  start,end,&h.t,&h.u,&h.v);
+      }
+    }
+    return h;
+  }
   Hit h=miss(end);
   bool any=mask==Shadow && !w->panes;
   uint32_t rkey=w->alpha ? ray_cov_key(r) : 0u;

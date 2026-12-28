@@ -442,7 +442,7 @@ const char *pt_pick(Scene *s, const uint32_t *ext_of_draw, uint64_t neod,
   pt_init_samples();
 
   const float time = 0.5f;
-  const Lens lens = pt_lens(c, time);
+  const Lens lens = pt_lens(&world, time);
   const V d = unit(axis_ray(lens, (float)px + 0.5f, (float)py + 0.5f, (int)w, (int)h));
   const float expv = c[BS_CAM_EXPOSURE];
   out[29] = lens.eye.x; out[30] = lens.eye.y; out[31] = lens.eye.z;

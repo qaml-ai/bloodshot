@@ -400,7 +400,7 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
   return NULL;
 }
 const char *pt_bind(Maps *maps,const Material *m,bool current) {
-  if (m->finish.w==BS_DRAW_PLUME) return NULL;
+  if (m->finish.w==BS_DRAW_PLUME || m->finish.w==BS_DRAW_CRYO) return NULL;
   static const unsigned slots[]={
     40,45,41,42,44,46,7,77,87,
     BS_DRAW_AUX_MAPS_OFFSET,BS_DRAW_AUX_MAPS_OFFSET+1,BS_DRAW_AUX_MAPS_OFFSET+2

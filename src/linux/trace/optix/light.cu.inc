@@ -4,35 +4,143 @@ static __device__ float mis(float a,float b) {
   float r=b/fmaxf(a,1.e-30f);
   return 1.f/(1.f+r*r);
 }
-static __device__ float panel_pdf(const RtDraw &o,float3 d,float distance) {
+static __device__ float panel_area_pdf(const RtDraw &o,float3 d,float distance) {
   return (1-frame.sky_pick)*o.pmf*distance*distance/fmaxf(1.e-15f,fabsf(dot(d,xyz(o.z)))*o.area);
 }
-static __device__ float3 cell(unsigned i,float &pdf) {
+
+// Near-field angular warp from ../aperture.h. The MIS path that hits a
+// panel and the direct sampler must use the same two strip Jacobians.
+struct Portal {
+  float3 u,v;
+  float width,height,x,y,z,warp;
+};
+static __device__ bool portal(const RtDraw &o,float3 p,Portal &l) {
+  float3 x=xyz(o.x),y=xyz(o.y),d=xyz(o.origin)-p;
+  float w2=dot(x,x),h2=dot(y,y),r2=.25f*fmaxf(w2,h2),z=fabsf(dot(xyz(o.z),d));
+  if (z*z>=r2 || fabsf(dot(x,y))>1.e-5f*o.area || !(w2>0 && h2>0)) return false;
+  float w=sqrtf(w2),h=sqrtf(h2);
+  float3 u=x/w,v=y/h;
+  float a=dot(u,d),b=dot(v,d);
+  float dx=fmaxf(0.f,fabsf(a)-.5f*w),dy=fmaxf(0.f,fabsf(b)-.5f*h);
+  float d2=z*z+dx*dx+dy*dy;
+  if (d2>=r2) return false;
+  l={u,v,w,h,a,b,z,fminf(1.f,1.5f*(1.f-d2/r2))};
+  return true;
+}
+static __device__ float strip_x(const Portal &l) {
+  float y=fmaxf(0.f,fabsf(l.y)-.5f*l.height);
+  return l.warp/fmaxf(.02f*l.width,sqrtf(l.z*l.z+y*y));
+}
+static __device__ float strip_y(const Portal &l,float x) {
+  return l.warp/fmaxf(.02f*l.height,sqrtf(l.z*l.z+x*x));
+}
+static __device__ float interval(float x,float w,float k,float u,float &density) {
+  float a=x-.5f*w,b=x+.5f*w,A=1.f+k*fabsf(a),B=1.f+k*fabsf(b);
+  if (a>=0 || b<=0) {
+    float t=B+u*(A-B);
+    density*=t*t/(A*B);
+    return a+u*w*(A/t);
+  }
+  float low=a/A,delta=b/B-low,q=low+u*delta,den=1.f-k*fabsf(q);
+  density*=w*den*den/delta;
+  return fminf(b,fmaxf(a,q/den));
+}
+static __device__ float strip_density(float x,float w,float k,float v) {
+  float a=x-.5f*w,b=x+.5f*w,A=1.f+k*fabsf(a),B=1.f+k*fabsf(b);
+  float jac=(a>=0 || b<=0) ? A*B : w/(b/B-a/A),scale=1.f+k*fabsf(v);
+  return jac/(scale*scale);
+}
+static __device__ float panel_pdf(const RtDraw &o,float3 d,float distance,float3 p) {
+  float pdf=panel_area_pdf(o,d,distance);
+  Portal l;
+  if (!portal(o,p,l)) return pdf;
+  float x=dot(d*distance,l.u),y=dot(d*distance,l.v);
+  return pdf*strip_density(l.x,l.width,strip_x(l),x)*strip_density(l.y,l.height,strip_y(l,x),y);
+}
+static __device__ float3 panel_sample(const RtDraw &o,float3 p,float a,float b,float &density) {
+  Portal l;
+  if (!portal(o,p,l)) return xyz(o.origin)+xyz(o.x)*(a-.5f)+xyz(o.y)*(b-.5f);
+  float x=interval(l.x,l.width,strip_x(l),a,density);
+  float y=interval(l.y,l.height,strip_y(l,x),b,density);
+  return xyz(o.origin)+l.u*(x-l.x)+l.v*(y-l.y);
+}
+static __device__ float feather(float x) {
+  float t=saturate(x);
+  return t*t*(3.f-2.f*t);
+}
+static __device__ float barn_door(float width,float x) {
+  if (width<=0.f) return 1.f;
+  float edge=fminf(.012f,width*.1f);
+  return feather((width-fabsf(x))/edge);
+}
+static __device__ float3 panel_emission(const RtDraw &o,float3 p,float3 outgoing) {
+  if (o.kind==BS_DRAW_SPOT) {
+    float z=dot(xyz(o.z),outgoing);
+    if (z<=o.cone.y) return rgb(0.f);
+    float x=dot(unit(xyz(o.x)),outgoing)/z,y=dot(unit(xyz(o.y)),outgoing)/z;
+    float beam=feather((z-o.cone.y)/(o.cone.x-o.cone.y));
+    beam*=barn_door(o.cone.z,x)*barn_door(o.cone.w,y);
+    if (o.maps.profile) {
+      float scale=.5f*o.cone.y/sqrtf(1.f-o.cone.y*o.cone.y);
+      beam*=map_red(o.maps.profile,make_float2(.5f+x*scale,.5f-y*scale));
+    }
+    return xyz(o.emit)*beam;
+  }
+  if (o.kind==BS_DRAW_DIFFUSER || o.kind==BS_DRAW_SILK) {
+    float3 d=p-xyz(o.origin);
+    float a=cosf(PI*dot(xyz(o.dual_x),d))*cosf(PI*dot(xyz(o.dual_y),d));
+    return xyz(o.emit)*(a*a);
+  }
+  return xyz(o.emit);
+}
+
+static __device__ bool linear_sky() {
+  float source=frame.camera.env.x;
+  return source>0.f && source!=floorf(source);
+}
+static __device__ float3 cell(unsigned i,float &pdf,float u,float v) {
   unsigned y=i/frame.sky_width;
   float area=4*PI*sinf(PI*(y+.5f)/frame.sky_height)*sinf(.5f*PI/frame.sky_height)/frame.sky_width;
   pdf=frame.sky_pick*(frame.cdf[i+1]-frame.cdf[i])/area;
+  // Bilinear RGBE uses repeat in longitude and clamp in latitude. The
+  // selection probability is still that of the original discrete cell.
+  if (linear_sky())
+    return bilinear(frame.sky,frame.sky_width,frame.sky_height,3,make_float2(u,v))*frame.camera.env.y;
   return xyz(frame.sky[i])*frame.camera.env.y;
 }
-static __device__ float3 escaped(float3 dir,float pdf,unsigned pixel,bool first,bool terminal) {
+// One raygen invocation owns the entire pixel. Optional AOVs never
+// participate in the beauty reduction or require cross-thread atomics.
+static __device__ void record_group(BsCamVec4 *groups,unsigned index,float3 value) {
+  if (groups) groups[index]=vec(xyz(groups[index])+value);
+}
+static __device__ float3 escaped(float3 dir,float pdf,unsigned pixel,bool first,bool terminal,
+                                 BsCamVec4 *groups=nullptr,float3 weight={}) {
   const BsCamera &c=frame.camera;
   bool plate=first && frame.backdrop;
   float3 sky=plate ? xyz(frame.backdrop[pixel]) : terminal ? rgb(0)
              : xyz(c.sky)+xyz(c.dome)*powf(saturate(dir.y),c.dome.w);
+  record_group(groups,0,sky*weight);
   for (unsigned j=0;j<frame.lights;j++) {
     const RtDraw &o=frame.draws[frame.draws[j].light];
     float k=o.cone.x;
     if (o.kind!=BS_DRAW_DIRECTIONAL || k>=1 || -dot(dir,xyz(o.z))<k) continue;
     float p=(1-frame.sky_pick)*o.pmf/(2*PI*(1-k));
-    sky=sky+xyz(o.emit)*((pdf>0 ? mis(pdf,p) : 1.f)/(PI*(1-k)*(1+k)));
+    float3 sun=xyz(o.emit)*((pdf>0 ? mis(pdf,p) : 1.f)/(PI*(1-k)*(1+k)));
+    record_group(groups,o.group,weight*sun);
+    sky=sky+sun;
   }
   if (plate || !frame.sky) return sky;
   float u=.5f+(c.env.z-atan2f(dir.x,dir.z))/(2*PI);
   float v=acosf(fminf(1.f,fmaxf(-1.f,dir.y)))/PI;
-  unsigned x=min(frame.sky_width-1,(unsigned)((u-floorf(u))*frame.sky_width));
+  u-=floorf(u);
+  if (linear_sky() && u>=1.f) u=0.f;
+  unsigned x=min(frame.sky_width-1,(unsigned)(u*frame.sky_width));
   unsigned y=min(frame.sky_height-1,(unsigned)(v*frame.sky_height));
   float p;
-  float3 flux=cell(y*frame.sky_width+x,p);
-  return sky+flux*(pdf>0 ? mis(pdf,p) : 1.f);
+  float3 flux=cell(y*frame.sky_width+x,p,u,v);
+  float3 hdri=flux*(pdf>0 ? mis(pdf,p) : 1.f);
+  record_group(groups,0,hdri*weight);
+  return sky+hdri;
 }
 static __device__ float3 dome(float a,float b,float3 &dir,float &pdf) {
   unsigned i=0,end=frame.sky_width*frame.sky_height;
@@ -47,10 +155,45 @@ static __device__ float3 dome(float a,float b,float3 &dir,float &pdf) {
   float mu=cosf(PI*y/frame.sky_height)*(1-b)+cosf(PI*(y+1)/frame.sky_height)*b;
   float r=sqrtf(saturate(1-mu*mu));
   dir=make_float3(r*sinf(phi),mu,r*cosf(phi));
-  return cell(i,pdf);
+  return cell(i,pdf,(x+u)/frame.sky_width,linear_sky() ? acosf(fminf(1.f,fmaxf(-1.f,mu)))/PI : 0.f);
+}
+// A finite point samples the subtended spherical cap from outside, or
+// a point on the whole sphere from inside. Its falloff uses the distance
+// to the centre. The shadow ends at the sampled surface (../light.c).
+static __device__ float3 point_light(const RtDraw &o,float3 p,float a,float v,float3 &wi,float &end) {
+  float3 d=xyz(o.origin)-p;
+  float d2=dot(d,d),r=o.maps.radius,r2=r*r,gain=1.f;
+  if (r>0.f && d2>r2) {
+    float s2=saturate(r2/d2),h=s2/(1.f+sqrtf(1.f-s2)),k=a*h;
+    float3 n=d/sqrtf(d2),x=basis_x(n);
+    wi=n*(1.f-k)+(x*cosf(2*PI*v)+cross(n,x)*sinf(2*PI*v))*sqrtf(fmaxf(0.f,k*(2.f-k)));
+    float along=dot(d,wi);
+    float3 lateral=d-wi*along;
+    end=fmaxf(0.f,along-sqrtf(fmaxf(0.f,r2-dot(lateral,lateral))));
+    gain=2.f/(2.f-h);
+  } else {
+    if (r>0.f) {
+      float z=1.f-2.f*a,ring=sqrtf(saturate(1.f-z*z));
+      d=d+make_float3(cosf(2*PI*v)*ring,sinf(2*PI*v)*ring,z)*r;
+    }
+    float length2=dot(d,d);
+    if (length2<=(r>0.f ? 1.e-12f : 0.f)) { end=0.f; return rgb(0.f); }
+    end=sqrtf(length2);
+    wi=d/end;
+  }
+  float z=-dot(wi,xyz(o.z)),outer=o.cone.y,inner=o.cone.x;
+  float beam=outer<0.f ? 1.f : feather((z-outer)/(inner-outer));
+  if (o.maps.profile) {
+    float lx=-dot(wi,xyz(o.x)),ly=-dot(wi,xyz(o.y));
+    float phi=lx*lx+ly*ly>1.e-12f ? atan2f(ly,lx) : 0.f;
+    float u=phi/(2*PI)+(phi<0.f ? 1.f : 0.f);
+    float theta=acosf(fminf(1.f,fmaxf(-1.f,z)))/PI;
+    beam*=fmaxf(0.f,map_red(o.maps.profile,make_float2(u,theta)));
+  }
+  return xyz(o.emit)*(beam/(d2+o.cone.z))*gain;
 }
 static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net,unsigned key,
-                                 bool last,float3 &diffuse) {
+                                 bool last,float3 &diffuse,unsigned &group,unsigned coverage,float time) {
   float a=net.draw(key+5),v=net.draw(key+6),pick=net.draw(key+7);
   float3 wi,emission;
   float pdf,end=FLT_MAX,specular=1;
@@ -66,6 +209,7 @@ static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net
       if (frame.draws[frame.draws[mid].light].cdf>u) right=mid; else left=mid+1;
     }
     const RtDraw &o=frame.draws[frame.draws[left].light];
+    group=o.group;
     emission=xyz(o.emit);
     pdf=(1-frame.sky_pick)*o.pmf;
     if (o.kind==BS_DRAW_DIRECTIONAL) {
@@ -73,33 +217,32 @@ static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net
       wi=-xyz(o.z);
       delta=k>=1;
       if (!delta) {
-        float3 x=unit(fabsf(wi.y)<.99f ? make_float3(wi.z,0,-wi.x) : make_float3(0,wi.z,-wi.y));
+        float3 x=basis_x(wi);
         float mu=1-a*(1-k);
         wi=wi*mu+(x*cosf(2*PI*v)+cross(wi,x)*sinf(2*PI*v))*sqrtf(saturate(1-mu*mu));
         pdf/=2*PI*(1-k);
         emission=emission/(PI*(1-k)*(1+k));
       }
     } else if (o.kind==BS_DRAW_POINT_LIGHT) {
-      float3 d=xyz(o.origin)-s.p;
-      float d2=dot(d,d);
-      if (!(d2>0)) return rgb(0);
-      end=sqrtf(d2);
-      wi=d/end;
-      float z=-dot(wi,xyz(o.z)),outer=o.cone.y,inner=o.cone.x;
-      float t=outer<0 ? 1.f : inner==outer ? float(z>=outer) : saturate((z-outer)/(inner-outer));
-      emission=emission*(t*t*(3-2*t)/(d2+o.cone.z));
+      emission=point_light(o,s.p,a,v,wi,end);
+      if (!(end>0.f)) return rgb(0.f);
       specular=o.specular;
       delta=true;
     } else {
-      float3 d=xyz(o.origin)+xyz(o.x)*(a-.5f)+xyz(o.y)*(v-.5f)-s.p;
+      float density=1.f;
+      float3 at=panel_sample(o,s.p,a,v,density),d=at-s.p;
       end=sqrtf(dot(d,d));
       if (end<1.e-8f) return rgb(0);
       wi=d/end;
       if (o.one_sided && dot(wi,xyz(o.z))>=0) return rgb(0);
-      pdf=panel_pdf(o,wi,end);
+      emission=panel_emission(o,at,-wi);
+      pdf=density*panel_area_pdf(o,wi,end);
+      delta=!o.mask;
+      specular=o.specular;
     }
   }
-  if (!(pdf>0) || dot(wi,s.g)<=0 || dot(wi,s.n)<=0 || !visible(s.p,wi,end)) return rgb(0);
+  if (!(pdf>0) || dot(wi,s.g)<=0 || dot(wi,s.n)<=0 || !visible(s.p,wi,end,coverage,time))
+    return rgb(0);
   float other;
   float3 response=evaluate(b,s.n,wo,wi,&other,&diffuse);
   if (specular!=1) response=diffuse+(response-diffuse)*specular;

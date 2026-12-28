@@ -161,7 +161,7 @@ static float lt_pmf(const World *w,const Object *o,V p,V n) {
   const float pv[3]={p.x,p.y,p.z},nv[3]={n.x,n.y,n.z};
   return hdr->p_finite_joint*bs_lt_pmf_finite(w->light_tree,pv,nv,(uint32_t)(o-w->objects));
 }
-static inline V add_distant_disks(const World *w,V sky,V d,float pdf,PtLightGroups *lg,V lg_scale) {
+static inline V add_distant_disks(const World *w,V sky,V d,float pdf,PtLightGroups *lg,V lg_scale,bool skip_sun) {
   if (w->light_tree) {
     const uint32_t *raw=(const uint32_t *)w->light_tree;
     const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)raw;
@@ -170,7 +170,7 @@ static inline V add_distant_disks(const World *w,V sky,V d,float pdf,PtLightGrou
       const Object *o=&w->objects[dist[j].light_idx];
       const Material *m=&o->m;
       float k=m->cone.x;
-      if (m->finish.w!=6 || k>=1 || -dot(d,m->z.xyz)<k) continue;
+      if (m->finish.w!=BS_DRAW_DIRECTIONAL || k>=1 || -dot(d,m->z.xyz)<k || (skip_sun && m->lamp.z>0)) continue;
       float p=(1-w->env_p)*o->pmf/(TAU*(1-k));
       V part=m->emit.xyz*((pdf>0 ? mis(pdf,p) : 1)/(PI*(1-k)*(1+k)));
       sky+=part;
@@ -182,7 +182,7 @@ static inline V add_distant_disks(const World *w,V sky,V d,float pdf,PtLightGrou
     const Object *o=&w->objects[w->lights[j]];
     const Material *m=&o->m;
     float k=m->cone.x;
-    if (m->finish.w!=6 || k>=1 || -dot(d,m->z.xyz)<k) continue;
+    if (m->finish.w!=BS_DRAW_DIRECTIONAL || k>=1 || -dot(d,m->z.xyz)<k || (skip_sun && m->lamp.z>0)) continue;
     float p=(1-w->env_p)*o->pmf/(TAU*(1-k));
     V part=m->emit.xyz*((pdf>0 ? mis(pdf,p) : 1)/(PI*(1-k)*(1+k)));
     sky+=part;
@@ -191,7 +191,7 @@ static inline V add_distant_disks(const World *w,V sky,V d,float pdf,PtLightGrou
   return sky;
 }
 
-V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale) {
+V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale,bool skip_sun) {
   V sky=rgb(0);
   if (w->dome) {
     float p;
@@ -199,9 +199,9 @@ V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale) {
     sky+=e*(pdf>0 ? mis(pdf,p) : 1);
   }
   pt_lg_add(lg,0u,lg_scale*sky);
-  return add_distant_disks(w,sky,d,pdf,lg,lg_scale);
+  return add_distant_disks(w,sky,d,pdf,lg,lg_scale,skip_sun);
 }
-V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale) {
+V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale,bool skip_sun) {
   const float *c=w->c;
   V sky=bg ? load3(bg) : load3(c+BS_CAM_SKY_R);
   if (!bg && (c[BS_CAM_ZENITH_R] || c[BS_CAM_ZENITH_G] || c[BS_CAM_ZENITH_B]))
@@ -212,7 +212,7 @@ V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg
     sky+=e*(pdf>0 ? mis(pdf,p) : 1);
   }
   pt_lg_add(lg,0u,lg_scale*sky);
-  return add_distant_disks(w,sky,d,pdf,lg,lg_scale);
+  return add_distant_disks(w,sky,d,pdf,lg,lg_scale,skip_sun);
 }
 V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
   const Material *m=&o->m;
@@ -582,6 +582,7 @@ V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
   }
   if (haze(w->c) && peak(v)>0) v*=pt_air(w->c,pick.origin,pick.dir,pick.distance,seed);
   if (w->fire && peak(v)>0) v*=pt_soot(w,pick.origin,pick.dir,pick.distance,time,uniform(seed+47));
+  if (w->cryo && peak(v)>0) v*=expf(-pt_cryo_tau(w,pick.origin,pick.dir,pick.distance));
   if (diff_out) *diff_out=v*pick.diff*scale;
   return v*pick.flux*scale;
 }

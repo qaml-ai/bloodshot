@@ -1,0 +1,60 @@
+/// Used inside the forced CPU and OptiX processes in pathtrace_linux_optix_tests.
+/// The same RGBA8 image is an sRGB albedo, a linear coverage mask, and
+/// a linear IES intensity. A zero alpha channel must not hide the card.
+namespace bloodshot
+
+priv fn optix_map_card(moving: bool, cutoff: f32) -> V3 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let tex = g.image(1u32, 1u32, [128u8, 255u8, 0u8, 0u8])?
+    let s = Scene3D {}
+    s.begin(matte_camera(), Trace3D {
+        sample_key: .Some(81u64), spp: 16u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+    })
+    let card = Material3D {
+        base_ior: 1.0, albedo: v3(1.0, 1.0, 1.0), albedo_map: tex, alpha_map: tex, alpha_cutoff: cutoff
+    }
+    // The moving instance exercises the same any-hit mask in batched traversal.
+    if moving {
+        s.moving_instance(panel, Transform3D {}, Transform3D.at(v3(0.01, 0.0, 0.0)), card)
+    } else {
+        s.instance(panel, Transform3D {}, card)
+    }
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -0.5)), Material3D { emission: v3(0.0, 0.0, 1.0) })
+    s.point_light(panel, PointLight3D {
+        position: v3(0.0, 0.0, 2.0), radius: 0.15, softening2: 0.04, ies_map: tex
+        intensity: v3(1.0, 1.0, 1.0).mul(4.04 * std.f32.PI)
+    })
+    matte_mean(trace_size(g, s, 8u32, 8u32)?)
+}
+
+priv fn optix_check_maps() needs { Host } fails { Error } {
+    for moving in [false, true] {
+        let card = optix_map_card(moving, 0.50)?
+        let back = optix_map_card(moving, 0.51)?
+        assert (card.x - 0.21586 * 128.0 / 255.0).abs() < 0.001
+        assert (card.y - 128.0 / 255.0).abs() < 0.001 && card.z == 0.0
+        assert back.x == 0.0 && back.y == 0.0 && back.z == 1.0
+    }
+    // Each candidate has its own stochastic coverage, including blockers
+    // on visibility rays. The same sample key must survive an intervening draw.
+    let pair = matte_meter(128u8, 0.0, 2, false)?
+    assert (pair.x - 0.752).abs() < 0.03 && pair.x + pair.y == 1.0
+    assert (matte_secondary(128u8, false, false)? - 0.5).abs() < 0.055
+    assert matte_meter(128u8, 0.0, 2, false)?.x == pair.x
+
+    // A projected field has no visible aperture. Calibrate it to unity
+    // on the white card, then attenuate with the gobo's linear red channel.
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let gobo = g.image(1u32, 1u32, [64u8, 255u8, 255u8, 0u8])?
+    let s = Scene3D {}
+    s.begin(matte_camera(), Trace3D { sample_key: .Some(82u64), spp: 8u32, bounces: 1u32 })
+    s.instance(panel, Transform3D {}, Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0 })
+    s.project(panel, Spot3D {
+        center: v3(0.0, 0.0, 10.0), aim: v3(0.0, 0.0, 0.0),
+        width: 0.05, height: 0.05, inner_deg: 2.0, outer_deg: 3.0, gobo
+    }.irradiance_at_aim(v3(std.f32.PI, std.f32.PI, std.f32.PI)))
+    let projected = matte_mean(trace_size(g, s, 8u32, 8u32)?)
+    assert (projected.x - 64.0 / 255.0).abs() < 0.001
+}

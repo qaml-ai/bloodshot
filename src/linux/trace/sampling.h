@@ -17,12 +17,14 @@ typedef struct {
 typedef struct {
   V eye,fwd,right,up;
   float slope,focus,radius;
+  V2 shift;
 } Lens;
 #pragma GCC visibility push(hidden)
 extern uint16_t pt_sobol[1024][NetAxes];
 void pt_init_samples(void);
-Lens pt_lens(const float *p,float time);
-Ray pt_pupil(Lens l,const float *c,V d,Net n);
+Lens pt_lens(const World *world,float time);
+V2 pt_aperture(const float *c,Net n);
+Ray pt_pupil(Lens l,const World *world,V d,V2 stop,Net n,float *flux);
 #pragma GCC visibility pop
 
 static inline unsigned hash32(unsigned k) {
@@ -55,11 +57,20 @@ static inline V sphere_cap(V axis,float cos_max,float x,float y) {
   V2 ring=disk(y,1-z*z);
   return mul(basis(axis),v3(ring.x,ring.y,z));
 }
+static inline V2 barrel_stop(Lens l,float clip,float x,float y,int w,int h) {
+  V2 field=(V2){2*x-w+2*l.shift.x*w,h-2*y-2*l.shift.y*h}/sqrtf(sq(w)+sq(h));
+  float length=sqrtf(sq(field.x)+sq(field.y));
+  return field*lo(.60f*clip,.95f/hi(length,1.e-6f));
+}
 static inline V axis_ray(Lens l,float x,float y,int w,int h) {
+  x+=l.shift.x*w;
+  y+=l.shift.y*h;
   return l.fwd+((2*x-w)*l.right+(h-2*y)*l.up)*(l.slope/h);
 }
-static inline Ray pt_primary(Lens l,const float *c,float x,float y,int w,int h,Net n) {
+static inline Ray pt_primary(Lens l,const World *world,float x,float y,int w,int h,Net n,float *flux) {
+  *flux=1.f;
   V d=axis_ray(l,x,y,w,h);
   if (!l.radius) return (Ray){l.eye,unit(d)};
-  return pt_pupil(l,c,d,n);
+  V2 stop=world->pupil.x ? barrel_stop(l,world->pupil.x,x,y,w,h) : (V2){0};
+  return pt_pupil(l,world,d,stop,n,flux);
 }

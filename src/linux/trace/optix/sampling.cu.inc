@@ -18,6 +18,10 @@ struct Net {
     x^=x*0x05526c56u; x^=x*0x53a22864u;
     return ((__brev(x)>>9)+.5f)*0x1p-23f;
   }
+  __device__ float time() const {
+    // Meshes can move even when the camera has no closing pose.
+    return draw(frame.camera.sky.w || frame.camera.shutter.x ? 4 : 2);
+  }
 };
 static __device__ float3 right_axis(float3 f,float roll) {
   float3 r=make_float3(-f.z,0,f.x);

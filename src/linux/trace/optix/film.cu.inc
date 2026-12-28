@@ -17,7 +17,8 @@ struct Moments {
 };
 struct Contribution { float3 value,diff; };
 
-extern "C" __global__ void __raygen__paths() {
+template<bool rigid>
+static __device__ void expose() {
   uint3 index=optixGetLaunchIndex();
   unsigned i=index.y*frame.width+index.x;
   const BsCamera &c=frame.camera;
@@ -25,23 +26,35 @@ extern "C" __global__ void __raygen__paths() {
   unsigned count=(unsigned)c.quality.x,seconds=0;
   Moments diffuse={},glossy={};
   RtGuide guide={};
+  guide.id=reflected_guide;
+  unsigned guides=0;
+  float3 sky=rgb(0),matte=rgb(0);
+  BsCamVec4 *groups=frame.groups ? frame.groups+8ull*i : nullptr;
+  if (groups) for (unsigned k=0;k<8;k++) groups[k]=vec(rgb(0));
   Contribution high[2]={};
   float third=0,mean=0,m2=0;
   bool mixed=false;
   for (;net.sample<count;net.sample++) {
     float3 forward;
     Ray ray=primary(index.x,index.y,net,forward);
-    Sample s=path(ray,forward,i,net);
+    Sample s=path<rigid>(ray,forward,i,net,groups);
+    if (frame.media) sky=sky+s.sky;
+    if (frame.matte && s.guide.id<frame.count) {
+      unsigned g=frame.draws[s.guide.id].matte;
+      matte=matte+make_float3(g==1,g==2,g==3);
+    }
     float n=net.sample+1;
-    if (!net.sample) {
+    if (guide.id==reflected_guide) {
       guide=s.guide;
+      guides=1;
       seconds=guide.second>0;
-    } else if (frame.guide) {
+    } else if (frame.guide && s.guide.id!=reflected_guide) {
+      float samples=++guides;
       mixed|=s.guide.id!=guide.id;
-      guide.normal=vec(xyz(guide.normal)+(xyz(s.guide.normal)-xyz(guide.normal))/n);
-      guide.tint=vec(xyz(guide.tint)+(xyz(s.guide.tint)-xyz(guide.tint))/n);
-      guide.z+=(s.guide.z-guide.z)/n;
-      guide.rough+=(s.guide.rough-guide.rough)/n;
+      guide.normal=vec(xyz(guide.normal)+(xyz(s.guide.normal)-xyz(guide.normal))/samples);
+      guide.tint=vec(xyz(guide.tint)+(xyz(s.guide.tint)-xyz(guide.tint))/samples);
+      guide.z+=(s.guide.z-guide.z)/samples;
+      guide.rough+=(s.guide.rough-guide.rough)/samples;
       if (s.guide.second>0) guide.second+=(s.guide.second-guide.second)/(float)++seconds;
     }
     if (!frame.glossy) s.diffuse=s.total;
@@ -74,6 +87,16 @@ extern "C" __global__ void __raygen__paths() {
       if (frame.glossy) { glossy.accumulate(g,-1); glossy.accumulate(g*scale); }
     }
   }
+  // Participating media use the shared integrator. In vacuum the
+  // eye segment transmits unity and only the first escape contributes.
+  float scale=c.quality.w/count;
+  if (frame.media) {
+    frame.media[3*i]=vec(rgb(0));
+    frame.media[3*i+1]=vec(sky*scale);
+    frame.media[3*i+2]=vec(rgb(1));
+  }
+  if (frame.matte) frame.matte[i]=vec(matte/(float)count);
+  if (groups) for (unsigned k=0;k<8;k++) groups[k]=vec(xyz(groups[k])*scale);
   frame.output[i]=diffuse.resolve(count);
   if (frame.glossy) frame.glossy[i]=glossy.resolve(count);
   if (frame.guide) {
@@ -81,3 +104,9 @@ extern "C" __global__ void __raygen__paths() {
     frame.guide[i]=guide;
   }
 }
+
+extern "C" __global__ void __raygen__paths() {
+  if (frame.rays) query_ray(optixGetLaunchIndex().x);
+  else expose<false>();
+}
+extern "C" __global__ void __raygen__rigid() { expose<true>(); }

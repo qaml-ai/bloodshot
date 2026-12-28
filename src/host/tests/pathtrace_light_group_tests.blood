@@ -187,6 +187,8 @@ priv fn light_group_volume_scene(tick: u64) -> (Geometry3D, Scene3D) fails { Err
 priv fn light_group_spawn(spec: LightGroupRole) -> str
     needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let pairs: Vec<(str, str)> = [("BLOODSHOT_LG_TEST_ROLE", spec.role.clone())]
+    // This child specifically verifies the wgpu-only fallback policy.
+    if spec.role == "auto_fb" { pairs.push(("BLOODSHOT_OPTIX_LIB", "/nonexistent-bloodshot-optix.so")) }
     if spec.dir.len() > 0 { pairs.push(("BLOODSHOT_AOV_DIR", spec.dir.clone())) }
     if spec.filter.len() > 0 { pairs.push(("BLOODSHOT_AOV", spec.filter.clone())) }
     if spec.trace_mode.len() > 0 { pairs.push(("BLOODSHOT_TRACE", spec.trace_mode.clone())) }
@@ -316,7 +318,8 @@ test "bloodshot.gpu: per-light-group EXR AOVs isolate lights, sum to beauty, and
             }
             return
         }
-        if ensure_cpu_trace_child("light_group")? { return }
+        let optix = std.os.target_os() == 0u8 && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") == "optix"
+        if !optix && ensure_cpu_trace_child("light_group")? { return }
 
         // Reject light_group = 8 in both CPU lint and MetalRT validation.
         let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 }

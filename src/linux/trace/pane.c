@@ -39,7 +39,7 @@ static bool terminal(const World *w,Ray r,Hit h,float time,bool sky,float width,
                      PtLightGroups *lg,V lg_scale) {
   if (!found(h)) {
     if (!sky) return false;
-    *value=pt_escaped(w,r.d,0,NULL,lg,lg_scale);
+    *value=pt_escaped(w,r.d,0,NULL,lg,lg_scale,false);
     return true;
   }
   const Object *o=w->objects+h.id;
@@ -57,8 +57,13 @@ static bool terminal(const World *w,Ray r,Hit h,float time,bool sky,float width,
   pt_lg_add(lg,pt_light_group(m),lg_scale*(*value));
   return true;
 }
+static bool sky_fog(const World *w) {
+  return w->fog0.x>0.f && w->fog1.w>0.f && w->fog3.x>0.f;
+}
 static bool pane_light(const World *w,V p,V d,float time,float pitch,float walked,V *value) {
-  if (w->fire || w->mists || w->med_analytic || w->med_tlas_nulls) return false;
+  if (w->fire || w->cryo || w->mists || w->med_analytic || w->med_tlas_nulls) return false;
+  // A reflected sky must pass through pt_fog_miss before it can terminate.
+  if (sky_fog(w)) return false;
   Ray r={p,d};
   Hit h=pt_hit(w,r,time,Indirect,0,FLT_MAX);
   if (found(h) && w->fog0.x>0.f) return false;
@@ -74,7 +79,7 @@ static V ripple(const Material *m,V incident,V normal,float a,float b) {
   delta*=lo(1,-.45f*dot(incident,normal)/hi(1.e-8f,norm(delta)));
   return reflect(incident,unit(normal+delta));
 }
-Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,
+Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,float width,
              uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior,
              float fog_dist,float fog_op,V *eye_vol) {
   float walked=0;
@@ -145,9 +150,9 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
       *pdf=0;
     }
     h=pt_hit(w,*r,time,*mask,0,FLT_MAX);
-    if (w->fire) {
+    if (w->fire || w->cryo) {
       V before=*sum;
-      pt_flame(w,*r,h.t,time,draw(n,k+5),*pdf ? share : rgb(1),weight,sum);
+      pt_flame(w,*r,h.t,time,draw(n,k+5),*pdf ? share : rgb(1),pitch,width+walked*pitch,weight,sum);
       if (eye_vol && *mask==Primary) *eye_vol+=*sum-before;
     }
     if (haze(w->c) && dot(r->d,normal)*(entry ? 1 : -1)>0)
@@ -155,9 +160,10 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
   }
   if (found(h)) {
     if (w->objects[h.id].m.finish.w==-4) { *weight=rgb(0); return miss(FLT_MAX); }
-    r->o-=walked*r->d;
     h.t+=walked;
   }
+  // Fog starts at the apparent eye even when the pane opens onto the sky.
+  if (found(h) || sky_fog(w)) r->o-=walked*r->d;
   return h;
 }
 
@@ -166,7 +172,7 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
 // into a common reflection. Charge each air and glass segment once.
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,
               float width,float pitch,V *value,PtLightGroups *lg,V lg_scale) {
-  if (w->fire || w->mists || w->med_analytic || w->med_tlas_nulls) return false;
+  if (w->fire || w->cryo || w->mists || w->med_analytic || w->med_tlas_nulls) return false;
   Hit h=pt_hit(w,r,time,mask,0,FLT_MAX);
   Ray start=r;
   float reach=h.t;
@@ -175,7 +181,7 @@ bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask
   if (!depth && sky && w->panes && found(h) && w->objects[h.id].m.finish.w==-4) {
     V unused=rgb(0);
     float pdf=0;
-    h=pt_panes(w,h,&r,time,n,1,pitch,&mask,&cover,&unused,&pdf,rgb(1),true,0.f,0.f,NULL);
+    h=pt_panes(w,h,&r,time,n,1,pitch,width,&mask,&cover,&unused,&pdf,rgb(1),true,0.f,0.f,NULL);
   }
   if (found(h) && w->fog0.x>0.f) return false;
   PtLightGroups gl;
