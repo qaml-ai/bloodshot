@@ -357,6 +357,10 @@ priv fn probe_env_items() -> Vec<str> {
             desc: "Logs GPU adapter, PSO, strip, OIDN, and trace diagnostics to stderr.",
         }),
         probe_env_item(ProbeEnvItem {
+            name: "BLOODSHOT_TRACE_TIMING", values: "any set value", def_val: "unset", scope: "linux",
+            desc: "Logs per-pass wall times and OptiX acceleration structure build counts to stderr.",
+        }),
+        probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_GROOM_STATS", values: "any set value", def_val: "unset", scope: "diagnostics",
             desc: "Logs hair/groom expansion stats to stderr.",
         }),
@@ -442,4 +446,5 @@ test "probe.env: documents BLOODSHOT_WGPU_BACKEND and decodes as JSON list" {
     assert env_json.contains("\"auto|vulkan|d3d12\"")
     assert env_json.contains("\"auto|cpu|optix|wgpu\"")
     assert env_json.contains("\"BLOODSHOT_OPTIX_LIB\"")
+    assert env_json.contains("\"BLOODSHOT_TRACE_TIMING\"")
 }

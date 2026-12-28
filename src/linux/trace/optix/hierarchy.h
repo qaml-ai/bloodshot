@@ -93,8 +93,7 @@ static bool instance_tree(Request *r,const OptixInstance *instances,unsigned cou
   return true;
 }
 
-static bool hierarchy(Request *r,const RtFrame *f,RtLaunch *d,OptixInstance *instances,
-                      OptixTraversableHandle *meshes) {
+static bool assemble(Request *r,const RtFrame *f,RtLaunch *d,OptixInstance *instances) {
   const RtLaunch *h=&f->launch;
   CUdeviceptr boxes=0;
   if (h->sphere_count && !sphere_buffers(r,h,d,&boxes)) return false;
@@ -109,8 +108,12 @@ static bool hierarchy(Request *r,const RtFrame *f,RtLaunch *d,OptixInstance *ins
       if (!cloud_mesh(r,o,boxes,it)) return false;
       continue;
     }
-    OptixTraversableHandle *gas=meshes+o->mesh;
-    if (!*gas && !triangle_mesh(r,h->spans+4*o->mesh,d,gas)) return false;
+    OptixTraversableHandle *gas=gpu.scene.meshes+o->mesh;
+    if (!*gas) {
+      r->pool=&gpu.scene.model;
+      if (!triangle_mesh(r,h->spans+4*o->mesh,d,gas)) return false;
+      r->pool=&gpu.scene.placement;
+    }
     it->traversableHandle=*gas;
     if (o->keys) {
       if (!moving_instance(r,o,it)) return false;
@@ -127,4 +130,76 @@ static bool hierarchy(Request *r,const RtFrame *f,RtLaunch *d,OptixInstance *ins
   for (unsigned i=0;i<f->instance_count;i++)
     if (f->instances[i].null_medium) instances[i].visibilityMask=0;
   return instance_tree(r,instances,f->instance_count,&d->solid_tree);
+}
+
+// Ignore host addresses. Motion matrices are stored consecutively in
+// draw order by geometry_packet and are compared separately below.
+static bool same_instances(Snapshot snapshot,const RtFrame *f) {
+  if (snapshot.size!=f->instance_count*sizeof(RtInstance)) return false;
+  const RtInstance *previous=snapshot.bytes;
+  for (unsigned i=0;i<f->instance_count;i++) {
+    RtInstance it=f->instances[i],old=previous[i];
+    if (memcmp(&it.transform,&old.transform,sizeof it.transform) ||
+        it.keys!=old.keys || it.mesh!=old.mesh || it.mask!=old.mask || it.alpha!=old.alpha ||
+        it.null_medium!=old.null_medium || it.first_sphere!=old.first_sphere ||
+        it.sphere_count!=old.sphere_count) return false;
+  }
+  return true;
+}
+
+static bool hierarchy(Request *r,const RtFrame *f,RtLaunch *d) {
+  Resident *s=&gpu.scene;
+  const RtLaunch *h=&f->launch;
+  size_t nv=4ull*f->nv,ni=4ull*f->ni,ns=4ull*f->ns;
+  size_t spheres=h->sphere_count*sizeof(RtSphere),motion=h->motion_count*sizeof(RtMatrix);
+  bool model=s->meshes && matches(s->vertices,h->vertices,nv) &&
+      matches(s->indices,h->indices,ni) && matches(s->spans,h->spans,ns);
+  if (!model) {
+    if (!save(&s->vertices,h->vertices,nv) || !save(&s->indices,h->indices,ni) ||
+        !save(&s->spans,h->spans,ns)) goto fail;
+    free(s->meshes);
+    s->meshes=calloc(f->ns/4,sizeof *s->meshes);
+    if (!s->meshes) goto fail;
+    s->model.used=0;
+    r->pool=&s->model;
+    CUdeviceptr ptr;
+    if (!upload(r,&ptr,h->vertices,nv)) return false;
+    s->positions=(const float *)ptr;
+    if (!upload(r,&ptr,h->indices,ni)) return false;
+    s->triangles=(const uint32_t *)ptr;
+    if (!upload(r,&ptr,h->spans,ns)) return false;
+    s->ranges=(const uint32_t *)ptr;
+  }
+  d->vertices=s->positions;
+  d->indices=s->triangles;
+  d->spans=s->ranges;
+  if (model && same_instances(s->instances,f) && matches(s->motion,h->motion,motion) &&
+      matches(s->spheres,h->spheres,spheres)) {
+    d->tree=s->tree;
+    d->solid_tree=s->solid_tree;
+    d->spheres=s->clouds;
+    return true;
+  }
+  if (!save(&s->instances,f->instances,f->instance_count*sizeof(RtInstance)) ||
+      !save(&s->motion,h->motion,motion) || !save(&s->spheres,h->spheres,spheres)) goto fail;
+  // Keep no dangling pointers into the host packet.
+  for (unsigned i=0;i<f->instance_count;i++)
+    ((RtInstance *)s->instances.bytes)[i].motion=NULL;
+  s->placement.used=0;
+  r->pool=&s->placement;
+  OptixInstance *instances=calloc(f->instance_count,sizeof *instances);
+  if (!instances) goto fail;
+  bool ok=assemble(r,f,d,instances);
+  free(instances);
+  if (!ok) return false;
+  s->tree=d->tree;
+  s->solid_tree=d->solid_tree;
+  s->clouds=d->spheres;
+  trim(&s->model);
+  trim(&s->placement);
+  CUDA(cuEventRecord(gpu.ready,gpu.build));
+  return true;
+fail:
+  snprintf(r->message,r->capacity,"cannot retain OptiX geometry");
+  return false;
 }

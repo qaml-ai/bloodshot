@@ -218,6 +218,104 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
     else { f->to[p]=dout; f->gto[p]=gout; }
   } else f->to[p]=dout;
 }
+// Four adjacent pixels share the same 7-row footprint, never a sum.
+// Keep patch, kernel and RGB reduction order identical to smooth_pixel.
+// Pad the three-pixel border on the right to allow full-width loads.
+enum { Band=32, Pitch=Band+8 };
+typedef struct { float r[Pitch],g[Pitch],b[Pitch],w[Pitch],l2[Pitch]; } BandRow;
+typedef struct { V4 r,g,b,w,mass; } Accum;
+static inline V4 load4(const float *p) {
+  V4 a;
+  memcpy(&a,p,sizeof a);
+  return a;
+}
+static inline V4 sq4(V4 a) { return a*a; }
+static inline V4 positive(V4 a) { return a<0.f ? (V4)0 : a; }
+static inline V4 dist4(const BandRow *a,const BandRow *b,unsigned x,unsigned u) {
+  V4 dr=sq4(load4(a->r+x)-load4(b->r+u));
+  V4 dg=sq4(load4(a->g+x)-load4(b->g+u));
+  V4 db=sq4(load4(a->b+x)-load4(b->b+u));
+  return dr+dg+db;
+}
+static bool smooth_ring(Filter *f,unsigned y,unsigned x,const float *scale) {
+  const Exposure *e=f->e;
+  const float *c=e->world->c;
+  const float budget=c[BS_CAM_OPAQUE_SPP] && c[BS_CAM_OPAQUE_SPP]<c[BS_CAM_SPP] ? c[BS_CAM_OPAQUE_SPP] : c[BS_CAM_SPP];
+  const unsigned base=y*e->width+x;
+  BandRow row[7];
+  float v0[Band];
+  for (unsigned j=0;j<7;j++) {
+    unsigned q=(y-3+j)*e->width+x-3;
+    BandRow *r=&row[j];
+    for (unsigned i=0;i<Pitch;i++) {
+      V4 t=exposed_at(f,q+i);
+      if (!finite3(t.xyz) || !isfinite(t.w)) return false;
+      r->r[i]=t.x; r->g[i]=t.y; r->b[i]=t.z; r->w[i]=t.w;
+      r->l2[i]=dot(t.xyz,t.xyz);
+      if (j==3 && i>=3 && i<Band+3) v0[i-3]=sq(.16f+.18f*lum(t.xyz));
+    }
+  }
+  static const float kw[5]={1,4,6,4,1};
+  Accum sums[Band/4]={0};
+  for (int j=-2;j<=2;j++) for (int i=-2;i<=2;i++) {
+    const float spatial=kw[i+2]*kw[j+2];
+    // Adjacent patch comparisons reuse each of these pixel pairs up to
+    // three times. Stage them once for this kernel displacement.
+    float differences[3][Band+4],lights[3][Band+4];
+    if (i || j) {
+      for (int h=0;h<3;h++) {
+        const BandRow *p=row+2+h,*q=p+j;
+        for (unsigned l=0;l<Band+4;l+=4) {
+          unsigned v=l+2,w=v+i;
+          V4 d=dist4(p,q,v,w);
+          V4 delta=positive(d-3.f*(load4(p->w+v)+load4(q->w+w)));
+          V4 light=load4(p->l2+v)+load4(q->l2+w);
+          memcpy(differences[h]+l,&delta,sizeof delta);
+          memcpy(lights[h]+l,&light,sizeof light);
+        }
+      }
+    }
+    for (unsigned k=0;k<Band;k+=4) {
+      Accum *acc=&sums[k/4];
+      unsigned t=k+3,u=t+i;
+      const BandRow *a=row+3,*b=a+j;
+      V4 weight=(V4)spatial;
+      if (i || j) {
+        V4 delta=0,light=0;
+        for (int dy=-1;dy<=1;dy++) for (int dx=-1;dx<=1;dx++) {
+          if (!dx && !dy) continue;
+          delta+=load4(differences[1+dy]+k+1+dx);
+          light+=load4(lights[1+dy]+k+1+dx);
+        }
+        V4 v=load4(v0+k)+9.f*positive(load4(a->w+t)+load4(b->w+u));
+        V4 excess=positive(dist4(a,b,t,u)/(3.f*v)-1.f);
+        // Keep the multiplication's rounding point from patch_win.
+        V4 scaled=.14f*light;
+        V4 patch=1.f/(1.f+sq4(delta/(24.f*sq(.14f)+scaled)));
+        weight*=patch/(1.f+sq4(excess));
+      }
+      acc->r+=load4(b->r+u)*weight;
+      acc->g+=load4(b->g+u)*weight;
+      acc->b+=load4(b->b+u)*weight;
+      acc->mass+=weight;
+      acc->w+=load4(b->w+u)*weight*weight;
+    }
+  }
+  // Unordered weights are skipped by the scalar path. Retry that path
+  // for a pathological patch before writing any of this band.
+  for (unsigned i=0;i<Band/4;i++) {
+    V4 m=sums[i].mass;
+    if (!finite3(m.xyz) || !isfinite(m.w)) return false;
+  }
+  for (unsigned i=0;i<Band;i++) {
+    Accum s=sums[i/4];
+    unsigned k=i&3;
+    float cov=sat(c[BS_CAM_IN_COVERAGE_FILTER])*scale[i];
+    f->to[base+i]=finish_lobe(exposed_at(f,base+i),v3(s.r[k],s.g[k],s.b[k]),rgb(1),
+                              s.mass[k],s.w[k],36.f,true,true,cov,0,budget);
+  }
+  return true;
+}
 static void smooth_row(void *ptr,unsigned row_idx) {
   Filter *f=ptr;
   unsigned y=f->e->roi_y+row_idx,width=f->e->width;
@@ -230,6 +328,18 @@ static void smooth_row(void *ptr,unsigned row_idx) {
   float inv_focus=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(1/c[BS_CAM_FOCUS]+1/c[BS_CAM_CLOSE_FOCUS]) : 1/c[BS_CAM_FOCUS];
   unsigned x0=f->e->roi_x,x1=x0+f->e->roi_w;
   for (unsigned x=x0;x<x1;x++) {
+    if (last_cov && x>=3 && x+Band<=x1 && x+Band+4<width && y>=3 && y+3<f->e->height) {
+      float scales[Band];
+      unsigned k=0;
+      for (;k<Band;k++) {
+        if (g[x+k].id==UINT32_MAX-1) scales[k]=1.f;
+        else if (pupil>0 && g[x+k].id!=UINT32_MAX) {
+          scales[k]=smooth(.45f,2.4f,pupil*fabsf(1/hi(.0001f,g[x+k].z)-inv_focus));
+          if (!(scales[k]>0)) break;
+        } else break;
+      }
+      if (k==Band && smooth_ring(f,y,x,scales)) { x+=Band-1; continue; }
+    }
     if (g[x].id==UINT32_MAX-1) { smooth_pixel(f,y,x,true,1.f); continue; }
     if (pupil>0 && g[x].id!=UINT32_MAX) {
       float blur=smooth(.45f,2.4f,pupil*fabsf(1/hi(.0001f,g[x].z)-inv_focus));

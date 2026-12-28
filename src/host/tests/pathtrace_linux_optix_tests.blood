@@ -50,6 +50,10 @@ priv fn optix_readback() needs { Host, ui.WindowHost } fails { Error } {
 }
 
 priv fn optix_child(role: str) needs { Host, std.sys.Stdio } fails { Error } {
+    if role == "cache" {
+        optix_check_reuse()?
+        return
+    }
     if role == "transport" {
         let g = Geometry3D {}
         let panel = g.add(Mesh3D.panel())
@@ -109,6 +113,7 @@ priv fn optix_spawn(role: str, mode: str, library: str) -> str
         ("BLOODSHOT_OPTIX_ROLE", role.clone()), ("BLOODSHOT_TRACE", mode.clone()),
         ("BLOODSHOT_OPTIX_LIB", library.clone()), ("BLOODSHOT_GPU_INFO", "1"),
     ]
+    if role == "cache" { pairs.push(("BLOODSHOT_TRACE_TIMING", "1")) }
     if role != "readback" {
         pairs.push(("VK_DRIVER_FILES", "/nonexistent-bloodshot-icd.json"))
         pairs.push(("VK_ICD_FILENAMES", "/nonexistent-bloodshot-icd.json"))
@@ -141,6 +146,10 @@ test "bloodshot.gpu: Linux OptiX selection, secondary rays and replay" {
             let log = optix_spawn("hardware", "optix", library)?
             assert log.contains("trace: optix 8x8") && log.contains("device shading")
             assert log.contains("batched ") && log.contains("rays, host shading")
+            let cache = optix_spawn("cache", "optix", library)?
+            assert linux_aov_count_substr(cache, "trace cache: blas=1 tlas=1") == 3
+            assert linux_aov_count_substr(cache, "trace cache: blas=0 tlas=1") == 2
+            assert linux_aov_count_substr(cache, "trace cache: blas=0 tlas=0") == 2
             let transport = optix_spawn("transport", "optix", library)?
             assert transport.contains("rays, host shading") && !transport.contains("trace: CPU")
             assert optix_spawn("hardware", "auto", library)?.contains("trace: optix 8x8")

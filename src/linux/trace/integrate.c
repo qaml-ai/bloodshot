@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "timing.h"
 // Deterministic reference path. One worker owns a pixel through all of its
 // samples, including the adaptive decision and the variance reduction.
 #include "history.h"
@@ -628,6 +632,7 @@ const char *pt_raw(Scene *s,Exposure *e) {
   return err;
 }
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out) {
+  double stamp=pt_timer();
   if (!w || !h || (uint64_t)w*h>33554432 || !out) return "invalid Scene3D dimensions";
   const float *c=s->packet;
   if (s->fire) {
@@ -692,11 +697,14 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
   e.lens=pt_lens(&world,0);
   plate_resolve_roi(&e,&world,c);
+  pt_elapsed(&stamp,"world");
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
   uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];
+  pt_elapsed(&stamp,"transport_total");
   if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
   if (filter_here) pt_filter(&e,tmp);
+  pt_elapsed(&stamp,"guides_filter");
   if ((error=pt_photons(&e))) goto done;
   if ((error=pt_shafts(&e))) goto done;
   if ((aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte|PtAovLightGroups,&e,tick))) goto done;
@@ -707,6 +715,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
     for (int k=0;k<4;k++)
       out[4*j+k]=bound(v[k],0,65000);
   }
+  pt_elapsed(&stamp,"resolve");
 done:
   free(e.media);
   free(e.matte);

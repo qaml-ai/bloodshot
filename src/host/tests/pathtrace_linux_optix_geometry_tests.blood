@@ -43,3 +43,36 @@ priv fn optix_check_geometry() needs { Host } fails { Error } {
         assert (total / 28.0 - ui.clamp01((31.5 - x.to_f32()) / 16.0)).abs() < 0.024
     }
 }
+
+// Changing framing and material must change pixels without rebuilding.
+// Moving the instance rebuilds only the top level. Replacing the vertices
+// with an equally sized plane invalidates both levels, including on rewind.
+priv fn optix_card(origin: f32, shift: f32, red: f32, eye: f32, width: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let mesh = Mesh3D.panel()
+    for i in 0..mesh.positions.len() { mesh.positions[i] = mesh.positions[i].add(v3(origin, 0.0, 0.0)) }
+    let panel = g.add(move mesh)
+    let s = Scene3D {}
+    s.begin(Camera3D {
+        eye: v3(eye, 0.0, 3.0), target: v3(eye, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 2.0,
+    }, Trace3D { sample_key: .Some(7u64), spp: 4u32, bounces: 1u32, environment: v3(0.0, 0.0, 1.0) })
+    s.instance(panel, Transform3D.at(v3(shift, 0.0, 0.0)), Material3D { emission: v3(red, 0.0, 0.0) })
+    trace_size(g, s, width, 8u32)?
+}
+
+priv fn optix_check_reuse() needs { Host } fails { Error } {
+    let a = optix_card(0.0, 0.0, 1.0, 0.0, 8u32)?
+    assert a[0] == 1.0 && a[2] == 0.0
+    let sky = optix_card(0.0, 0.0, 1.0, 5.0, 16u32)?
+    assert sky[0] == 0.0 && sky[2] == 1.0
+    let tint = optix_card(0.0, 0.0, 0.25, 0.0, 8u32)?
+    assert tint[0] == 0.25 && tint[2] == 0.0
+    let moved = optix_card(0.0, 5.0, 1.0, 0.0, 16u32)?
+    assert linux_light_tree_bits_eq(moved.view_of(), sky.view_of())
+    let back = optix_card(0.0, 0.0, 1.0, 0.0, 8u32)?
+    assert linux_light_tree_bits_eq(back.view_of(), a.view_of())
+    let offset = optix_card(5.0, 0.0, 1.0, 0.0, 16u32)?
+    assert linux_light_tree_bits_eq(offset.view_of(), sky.view_of())
+    let replay = optix_card(0.0, 0.0, 1.0, 0.0, 8u32)?
+    assert linux_light_tree_bits_eq(replay.view_of(), a.view_of())
+}
