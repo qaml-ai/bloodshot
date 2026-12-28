@@ -169,6 +169,9 @@ V pt_film(const Material *m,float cosine);
 void pt_init_ggx(void);
 const void *pt_energy(size_t *n);
 const char *pt_gpu(Scene *s,Exposure *e,bool *active);
+#ifdef __linux__
+const char *pt_optix(Exposure *e,bool force,bool *active);
+#endif
 Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);
 V pt_eval_coat(const Lobes *l,V dir);

@@ -479,7 +479,19 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   *active=false;
   if (mode && !strcmp(mode,"cpu")) return NULL;
   bool force=mode && !strcmp(mode,"wgpu");
+#ifdef __linux__
+  bool optix=mode && !strcmp(mode,"optix");
+  if (mode && !force && !optix && strcmp(mode,"auto")) return "BLOODSHOT_TRACE must be auto, cpu, optix or wgpu";
+  if (!force) {
+    const char *failure=pt_optix(e,optix,active);
+    if (optix || *active) return failure;
+    // Missing module or unsupported packet continues through normal wgpu
+    // selection. A failed launch is retried from scratch on the CPU.
+    if (failure) { note_cpu_fallback("OptiX",failure); return NULL; }
+  }
+#else
   if (mode && !force && strcmp(mode,"auto")) return "BLOODSHOT_TRACE must be auto, cpu or wgpu";
+#endif
   Layout layout;
   const char *err=pt_layout(e,&layout);
   if (err) {

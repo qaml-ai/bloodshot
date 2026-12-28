@@ -551,7 +551,7 @@ priv fn TraceBenchConfig.usage_text() -> str {
     s.push("  --compare A B          Compare two report JSON files with Pareto verdicts\n")
     s.push("  -h, --help             Show this help text\n\n")
     s.push("Scenes: ${trace_bench_scene_names_csv()}\n")
-    s.push("Backend: set BLOODSHOT_TRACE (auto|cpu|wgpu on Linux/Windows; metalrt on macOS).\n")
+    s.push("Set BLOODSHOT_TRACE (auto|cpu|wgpu on Linux/Windows, also optix on Linux, metalrt on macOS).\n")
     s
 }
 

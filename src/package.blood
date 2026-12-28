@@ -20,6 +20,7 @@ Package {
                 "linux/fx_banks.c", "linux/negative.c", "linux/aperture.c", "linux/bloom.c", "linux/compute.c", "linux/rows.c", "linux/receipt.c", "linux/project_os.c", "linux/stamp/compiler.c", "linux/stamp/record.c", "linux/stamp/volume.c",
                 "linux/trace/gpu/dispatch.c", "linux/trace/gpu/packet.c", "linux/trace/gpu/pages.c",
                 "linux/trace/gpu/plume.c",
+                "linux/trace/optix/backend.c",
                 "linux/trace/air.c",
                 "linux/trace/aov.c",
                 "linux/trace/bsdf.c",
@@ -59,7 +60,7 @@ Package {
                 "linux/trace/surface.c"
             ]
             c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror", "-I/usr/include/fribidi", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include"]
-            libs: ["GLU", "fribidi", "exif", "cairo", "swscale", "avformat", "avcodec", "avutil", "z", "png", "harfbuzz", "fontconfig", "freetype", "wgpu_native", "m"]
+            libs: ["GLU", "fribidi", "exif", "cairo", "swscale", "avformat", "avcodec", "avutil", "z", "png", "harfbuzz", "fontconfig", "freetype", "wgpu_native", "m", "dl"]
             ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
         }
         // Windows keeps the Linux host's shape: the CPU reference passes (canvas, layer, stamps,
