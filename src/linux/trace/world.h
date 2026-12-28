@@ -159,7 +159,7 @@ typedef struct {
   float *packet;
   uint32_t stride;
   unsigned control;
-  bool stellar;
+  bool stellar,optix;
   struct TraceBuffers *device;
   struct History *history;
   struct Fire *fire;

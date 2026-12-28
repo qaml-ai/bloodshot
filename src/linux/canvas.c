@@ -512,12 +512,40 @@ uint64_t bloodshot_canvas_negative(uint32_t w, uint32_t h, const uint8_t *path, 
 extern uint64_t bloodshot_cinema_post_slice(uint8_t *, uint64_t, uint32_t,
                                                uint32_t, const float *,
                                                uint64_t, uint32_t);
+
+// On GB10, round-tripping the shutter through the UI texture and its reused
+// readback buffer occasionally returned 128-byte spans of the prior frame.
+// The final dispatch already packed BGRA8. Map a fresh copy of that buffer
+// directly, just as the deep readback reads the shutter's float buffer.
+static uint64_t read_shutter(uint8_t *out) {
+  size_t pitch = 4ull * frame.params.stride, row = 4ull * frame.w;
+  size_t size = pitch * frame.h;
+  uint8_t *pixels = pitch == row ? out : malloc(size);
+  if (!pixels) return fail("cannot allocate padded shutter readback");
+  Compute loan = {.device = gpu.device, .queue = wgpuDeviceGetQueue(gpu.device)};
+  Storage staging = {buffer(gpu.device, size, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst), size};
+  WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu.device, NULL);
+  bool ok = enc && staging.handle &&
+            bs_read(&loan, enc, (Storage){gpu.output, size}, staging, pixels, size);
+  if (enc) wgpuCommandEncoderRelease(enc);
+  bs_release(&staging);
+  if (loan.queue) wgpuQueueRelease(loan.queue);
+  if (pixels != out) {
+    if (ok)
+      for (unsigned y = 0; y < frame.h; ++y)
+        memcpy(out + y * row, pixels + y * pitch, row);
+    free(pixels);
+  }
+  return ok ? 1 : fail(loan.error[0] ? loan.error : "shutter readback failed");
+}
+
 uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t n, uint32_t w,
                                        uint32_t h) {
   if (!out || !w || !h || (uint64_t)w * h > n / 4u)
     return fail("GPU canvas output BGRA slice too small");
-  bool ok = frame.finished && frame.w == w && frame.h == h &&
-            (frame.high
+  if (!frame.finished || frame.w != w || frame.h != h) return 0;
+  if (frame.film.traced && frame.film.scene.optix) return read_shutter(out);
+  bool ok = (frame.high
                  ? ui_gpu_read_pixels(high, out, n)
                  : blood_linux_read_pixels(frame.host, out, n)) == 4ull * w * h;
   return ok && (!frame.grade ||

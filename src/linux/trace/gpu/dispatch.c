@@ -477,6 +477,7 @@ static void note_cpu_fallback(const char *reason,const char *detail) {
 const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   const char *mode=getenv("BLOODSHOT_TRACE");
   *active=false;
+  s->optix=false;
   if (mode && !strcmp(mode,"cpu")) return NULL;
   bool force=mode && !strcmp(mode,"wgpu");
 #ifdef __linux__
@@ -484,6 +485,7 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   if (mode && !force && !optix && strcmp(mode,"auto")) return "BLOODSHOT_TRACE must be auto, cpu, optix or wgpu";
   if (!force) {
     const char *failure=pt_optix(e,optix,active);
+    s->optix=*active;
     if (optix || *active) return failure;
     // Missing module or unsupported packet continues through normal wgpu
     // selection. A failed launch is retried from scratch on the CPU.

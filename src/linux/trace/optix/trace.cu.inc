@@ -78,6 +78,8 @@ static __device__ Surface surface(const RtDraw &o,Hit h,float3 wo) {
   float3 g=normal(o,cross(ab,ac));
   float3 n=normal(o,na+(load3(b+3)-na)*h.u+(load3(c+3)-na)*h.v);
   if (dot(g,wo)<0) g=-g;
+  // Match surface.c when vertex normals are absent or cancel.
+  if (dot(n,n)<.5f) n=g;
   if (dot(n,wo)<0) n=-n;
   float3 q=load3(a)+ab*h.u+ac*h.v;
   float3 p=xyz(o.origin)+xyz(o.x)*q.x+xyz(o.y)*q.y+xyz(o.z)*q.z;

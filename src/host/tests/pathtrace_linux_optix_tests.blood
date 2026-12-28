@@ -1,0 +1,130 @@
+/// Force driver selection in isolated processes. The missing-module and
+/// unsupported-surface cases also run on a Linux host without NVIDIA.
+namespace bloodshot
+
+priv fn optix_panel(shift: f32, anisotropy: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 30.0 },
+        Trace3D { sample_key: .Some(191u64), spp: 8u32, bounces: 2u32, environment: v3(1.0, 1.0, 1.0) },
+    )
+    s.instance(panel, Transform3D.at(v3(shift, 0.0, 0.0)).scaled(4.0, 3.0, 1.0),
+        Material3D { albedo: v3(0.25, 0.5, 0.75), base_ior: 1.0, anisotropy })
+    trace_size(g, s, 8u32, 8u32)?
+}
+
+// Alternate a full-frame emitter and a dark frame through a resident reader.
+// A non-aligned width also exercises removal of WebGPU row padding.
+priv fn optix_readback() needs { Host, ui.WindowHost } fails { Error } {
+    let g = Geometry3D {}
+    let chip = g.add(Mesh3D.panel())
+    let spec = CanvasSpec { width_px: EvenPx(130u32), height_px: EvenPx(72u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+    let scene = Scene<ExposureWedge> {
+        title: "Wedge", rig: ExposureWedge { chip, ink: false }, geometry: move g, spec, duration_ns: 2 * NS_PER_S,
+        tl: CompiledTimeline.empty(2 * NS_PER_S), audio: []
+    }
+    let reader = SceneReader.open(scene, spec)?
+    let failure: Option<Error> = try {
+        let blur = BlurConfig { mode: .Fixed { samples: 1u8 } }
+        let bytes = spec.frame_bytes()
+        let first = std.buf.filled<u8>(bytes, 0u8)
+        let next = std.buf.filled<u8>(bytes, 0u8)
+        let bright = std.buf.slice_mut<u8>(mut first, 0, bytes)
+        let out = std.buf.slice_mut<u8>(mut next, 0, bytes)
+        reader.read_bgra(scene, 61, blur, mut bright)?
+        for _i in 0..4 {
+            reader.read_bgra(scene, 0, blur, mut out)?
+            for p in 0..(bytes / 4) {
+                assert bright[4 * p + 2] > out[4 * p + 2]
+                assert out[4 * p + 3] == 255u8
+            }
+            reader.read_bgra(scene, 61, blur, mut out)?
+            for p in 0..bytes { assert bright[p] == out[p] }
+        }
+        .None
+    } catch { e => .Some(e) }
+    reader.close()
+    if failure is .Some(e) { fail e }
+}
+
+priv fn optix_child(role: str) needs { Host } fails { Error } {
+    if role == "missing" || role == "material" {
+        let expected = if role == "missing" { "OptiX module unavailable" } else { "material unsupported on OptiX" }
+        let rejected = try {
+            let _ = optix_panel(0.0, if role == "missing" { 0.0f32 } else { 0.5f32 })?
+            false
+        } catch { Error { detail, .. } => detail.contains(expected) }
+        assert rejected
+        return
+    }
+    // At unit IOR under a constant white sky a diffuse continuation must
+    // return exactly the albedo (modulo round-off). A miss sees white.
+    let a = optix_panel(0.0, 0.0)?
+    let sky = optix_panel(6.0, 0.0)?
+    let replay = optix_panel(0.0, 0.0)?
+    for i in 0..64u64 {
+        for c in 0..3u64 {
+            let k = 4 * i + c
+            assert (a[k] - (c + 1).to_f32() * 0.25).abs() < 0.0001
+            assert sky[k] == 1.0
+        }
+    }
+    for i in 0..a.len() { assert a[i] == replay[i] }
+    if role == "hardware" {
+        // Force a real shadow ray with a camera-hidden occluder, and
+        // exercise directional sampling beside a point emitter.
+        assert practical_card(1.0, v3(0.0, 0.0, -1.0), 0u8, false)?.length() < 0.00001
+        assert sun_with_occluded_point(10.0, 11u64)? > 0.1
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let sky_map = g.hdr(panorama_markers_hdr().view_of())?
+        let image = render_panorama_facing(g, panel, sky_map, 0.5, false)?
+        assert_markers_left_to_right(image.view_of())
+    }
+}
+
+priv fn optix_spawn(role: str, mode: str, library: str) -> str
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let pairs: Vec<(str, str)> = [
+        ("BLOODSHOT_OPTIX_ROLE", role.clone()), ("BLOODSHOT_TRACE", mode.clone()),
+        ("BLOODSHOT_OPTIX_LIB", library.clone()), ("BLOODSHOT_GPU_INFO", "1"),
+    ]
+    if role != "readback" {
+        pairs.push(("VK_DRIVER_FILES", "/nonexistent-bloodshot-icd.json"))
+        pairs.push(("VK_ICD_FILENAMES", "/nonexistent-bloodshot-icd.json"))
+    }
+    if role == "no_device" { pairs.push(("CUDA_VISIBLE_DEVICES", "-1")) }
+    let out = reexec_self_with_env(
+        ["BLOODSHOT_SPP", "BLOODSHOT_BOUNCES", "BLOODSHOT_ADAPTIVE_ERROR", "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV"],
+        pairs.view_of(),
+    )?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Host, "OptiX $role ($mode) failed: ${out.stdout} ${out.stderr}")
+    }
+    out.stderr
+}
+
+test "bloodshot.gpu: Linux OptiX selection, secondary rays and replay" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.sys.Env.var("BLOODSHOT_OPTIX_ROLE") is .Some(role) {
+            if role == "readback" {
+                provide { ui.WindowHost } { optix_readback()? }
+            } else { optix_child(role)? }
+            return
+        }
+        let absent = "/nonexistent-bloodshot-optix.so"
+        let _ = optix_spawn("missing", "optix", absent)?
+        let _ = optix_spawn("material", "optix", absent)?
+        assert optix_spawn("fallback", "auto", absent)?.contains("trace: CPU (no hardware GPU adapter")
+        if std.sys.Env.var("BLOODSHOT_OPTIX_LIB") is .Some(library) {
+            assert optix_spawn("hardware", "optix", library)?.contains("trace: optix 8x8")
+            assert optix_spawn("hardware", "auto", library)?.contains("trace: optix 8x8")
+            assert optix_spawn("readback", "optix", library)?.contains("trace: optix 130x72")
+            assert optix_spawn("no_device", "auto", library)?.contains("trace: CPU (OptiX:")
+            assert !optix_spawn("reference", "cpu", library)?.contains("trace: optix")
+        }
+    }
+}

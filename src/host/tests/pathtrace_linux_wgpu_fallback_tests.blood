@@ -55,6 +55,7 @@ priv fn fallback_spawn(exe: str, role: str, mode: str) -> str
         "-u", "BLOODSHOT_AOV_DIR",
         "-u", "BLOODSHOT_AOV",
         "BLOODSHOT_GPU_INFO=1",
+        "BLOODSHOT_OPTIX_LIB=/nonexistent-bloodshot-optix.so",
         "VK_DRIVER_FILES=/nonexistent-bloodshot-icd.json",
         "VK_ICD_FILENAMES=/nonexistent-bloodshot-icd.json",
         "BLOODSHOT_WGPU_FB_ROLE=${role}",
