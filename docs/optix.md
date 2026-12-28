@@ -20,6 +20,8 @@ mkdir -p "$HOME/.local/opt"
 git clone --depth 1 --branch v9.0.0 https://github.com/NVIDIA/optix-dev.git "$HOME/.local/opt/optix-9.0"
 ./scripts/build-optix.sh
 export BLOODSHOT_OPTIX_LIB="$PWD/target/optix/libbloodshot_optix.so"
+# Select the NVIDIA Vulkan canvas on the two prepared Sparks.
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json
 ./scripts/bloodshot verify copper_relay
 ./scripts/bloodshot verify celadon
 ./scripts/bloodshot test --only src/host/tests/pathtrace_linux_optix_tests
@@ -43,7 +45,9 @@ searches the system library path for `libbloodshot_optix.so` if unset.
 | `wgpu` | Require the existing compute tracer. |
 
 Set `BLOODSHOT_GPU_INFO=1` to check the device, resolution, sample count
-and shading mode. The module uses the first visible CUDA device. Both modes
+and shading mode. Set `BLOODSHOT_TRACE_TIMING=1` to print per-pass times
+and the number of acceleration structures rebuilt for each exposure.
+The module uses the first visible CUDA device. Both modes
 trace primary, continuation and shadow rays with OptiX. Neither requires a
 change to the film.
 
@@ -69,8 +73,11 @@ change to the film.
   volume and eight light-group EXRs via `BLOODSHOT_AOV_DIR` and
   `BLOODSHOT_AOV`. The spatial filter, grading, photon pass, probe bake,
   direct-light seed pass and other auxiliary processing stay on the host.
-  The module retains pipelines and rebuilds scene acceleration structures
-  for each exposure. The shutter still uses the Linux Vulkan canvas.
+  The shutter still uses the Linux Vulkan canvas. The renderer keeps
+  pipelines and the most recent scene resident across frames. Celadon
+  uses a fixed sample key, so use separate AOV directories when retaining
+  multiple exposures with the same key. See the
+  [GB10 performance report](optix-performance.md) for timings and profiling.
 
 ### Reproducibility and limits
 
@@ -82,9 +89,9 @@ can differ across backends. Verify the same backend by rendering the same
 frames in reverse order and comparing the PNGs with `cmp`.
 
 Linux still lacks the Metal Aether solver and its advanced plume modes,
-multiple coupled domains, solid fluid obstacles, impact and steam/exhaust
-simulation. The classic single-domain solver differs in feathering, clipping,
-HDR scaling and volume guides. Solar caustics use visible receivers and
+multiple independent plume domains, solid fluid obstacles, impact,
+liquid and steam/exhaust simulation. The classic single-domain solver
+differs in feathering, clipping, HDR scaling and volume guides. Solar caustics use visible receivers and
 the Linux photon limit of 8,388,608 per light. Metal's world-space cache
 for indirect and submerged receivers is absent. Existing Linux restrictions
 on temporal reuse with deformed meshes or grooms still apply. Filtering uses
