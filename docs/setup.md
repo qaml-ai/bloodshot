@@ -69,7 +69,7 @@ The launcher uses `scripts/fonts-linux.conf` unless `FONTCONFIG_FILE` is set.
 It also reads fonts from `$XDG_DATA_HOME/bloodshot/fonts`.
 
 Extract [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
-(`wgpu-linux-x86_64-release.zip`) so `include/webgpu/webgpu.h` and `lib/` sit
+(`wgpu-linux-x86_64-release.zip` or `wgpu-linux-aarch64-release.zip`) so `include/webgpu/webgpu.h` and `lib/` sit
 directly under `~/.local/opt/wgpu-29` (for example
 `unzip wgpu-linux-x86_64-release.zip -d ~/.local/opt/wgpu-29`), or point
 `WGPU_HOME` (or `WGPU_NATIVE_DIR`) at that directory. Because Blood 0.0.23
@@ -106,8 +106,11 @@ blood run tools/linux_proof.blood
   let the headless `wgpu-native` compute tracer see non-conformant Vulkan
   adapters such as Mesa Dozen instead of only `llvmpipe`. It is off by default,
   and non-conformant drivers may have missing or broken features.
-* For `Scene3D`, `BLOODSHOT_TRACE=auto` (default, or unset) automatically falls
-  back from `wgpu` to the CPU path tracer (all `60/60` `BsMatExt` words,
+* For NVIDIA hardware ray tracing, build the optional [OptiX module](optix.md)
+  and set `BLOODSHOT_TRACE=optix` to require it. The Vulkan canvas still needs
+  wgpu-native. `BLOODSHOT_TRACE=auto` (default, or unset) tries OptiX first for
+  supported `Scene3D` packets when the module is installed.
+* The automatic wgpu route falls back to the CPU path tracer (all `60/60` `BsMatExt` words,
   `Medium3D`/`Vol3D` and analytic `SphereCloud3D`) whenever a scene uses
   `SphereCloud3D`, active `Medium3D` or active `MatExt`. Explicit
   `BLOODSHOT_TRACE=wgpu` fails with an error instead of dropping them.

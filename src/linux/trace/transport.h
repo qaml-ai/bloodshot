@@ -100,7 +100,8 @@ typedef struct {
   const float *backdrop;
   V4 *output;
   V4 *glossy;
-  bool has_glossy;
+  V4 *filter_tmp;
+  bool has_glossy,allow_gpu_filter,filtered;
   Guide *guide;
   PtMedia *media;
   V *matte;
@@ -169,6 +170,13 @@ V pt_film(const Material *m,float cosine);
 void pt_init_ggx(void);
 const void *pt_energy(size_t *n);
 const char *pt_gpu(Scene *s,Exposure *e,bool *active);
+typedef const char *PtQueue(Exposure *e,void *context);
+const char *pt_transport(Exposure *e,PtQueue *queue,void *context);
+void pt_pixel(Exposure *e,unsigned x,unsigned y);
+#ifdef __linux__
+const char *pt_optix(Exposure *e,bool force,bool *active);
+bool pt_optix_filter_plate(Exposure *e,V4 *tmp);
+#endif
 Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);
 V pt_eval_coat(const Lobes *l,V dir);
@@ -180,11 +188,11 @@ float pt_clean(const World *w,const Object *o,V p,float ci,float width);
 float pt_light_pdf(const World *w,const Object *o,Ray r,float dist,V lt_p,V lt_n);
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,
               float width,float pitch,V *value,PtLightGroups *lg,V lg_scale);
-Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,
+Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,float width,
              uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior,
              float fog_dist,float fog_op,V *eye_vol);
-V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale);
-V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale);
+V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale,bool skip_sun);
+V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale,bool skip_sun);
 V pt_emitted(const World *w,const Object *o,V p,V outgoing);
 Source pt_propose(const World *w,V p,float a,float b,float select,bool last);
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore);

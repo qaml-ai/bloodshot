@@ -1,4 +1,5 @@
 #include "air.h"
+#include "exclude.h"
 
 Chord pt_chord(const float *c,Ray r,float end) {
   if (c[BS_CAM_AIR_BOX_ENABLED]<0) return (Chord){0,lo(end,c[BS_CAM_AIR_DISTANCE])};
@@ -22,7 +23,7 @@ Chord pt_thermal_chord(const float *c,Ray r,float end) {
 }
 static V vsin(V p) { return v3(sinf(p.x),sinf(p.y),sinf(p.z)); }
 static V vcos(V p) { return v3(cosf(p.x),cosf(p.y),cosf(p.z)); }
-static V billow(V q,float t) {
+V pt_billow(V q,float t) {
   V p=q*1.51f+v3(.19f,-.14f,.11f)*t;
   V v=vcos(p.yzx+.73f*vsin(p.zxy))-vsin(p.zxy-.57f*vcos(p.yzx));
   V b=q+v*.46f+v3(.13f,-.106f,.048f)*t;
@@ -38,7 +39,7 @@ float pt_density(const float *c,V p) {
       fade*=smooth(0,c[BS_CAM_AIR_BOX_FEATHER],rim[k]);
   }
   if (!c[BS_CAM_AIR_VARIATION] || !fade) return fade;
-  V q=billow(p*c[BS_CAM_AIR_FREQUENCY],c[BS_CAM_AIR_TIME_S]);
+  V q=pt_billow(p*c[BS_CAM_AIR_FREQUENCY],c[BS_CAM_AIR_TIME_S]);
   float f=.59f*pt_noise(q)+.275f*pt_noise(q*2.71f)+.135f*pt_noise(q*6.31f);
   float smoke=.20f+1.40f*smooth(.26f,.73f,f)+.42f*expf(-fabsf(f-.49f)*24);
   return fade*lerp(1,smoke,c[BS_CAM_AIR_VARIATION]);
@@ -130,7 +131,7 @@ static V4 loop_phase_weights(float time_s,float loop_hz) {
   return (V4){u0*period,u1*period,w0,w1};
 }
 static float air_billow_fbm(V q,float t) {
-  V b=billow(q,t);
+  V b=pt_billow(q,t);
   return .59f*pt_noise(b)+.275f*pt_noise(b*2.71f)+.135f*pt_noise(b*6.31f);
 }
 float pt_density_world(const World *w,V p) {
@@ -447,7 +448,7 @@ V pt_fog(const World *w,V origin,V dir,float t_hit,float prior_dist,float prior_
   }
   return inscatter;
 }
-static float mist_column(const Object *o,Ray r,float end,float time,float phase,float *t_mid) {
+static float mist_column(const World *w,const Object *o,Ray r,float end,float time,float phase,float *t_mid) {
   const Material *m=&o->m;
   V p=project(o->dual,r.o-at_time(o,time).o),d=project(o->dual,r.d);
   float inv=1/sqrtf(hi(dot(d,d),1.e-24f));
@@ -464,10 +465,21 @@ static float mist_column(const Object *o,Ray r,float end,float time,float phase,
   float mid=sq(.5f*(a+b)),v=sq(.5f*(b-a));
   float mass=sq(k-mid)+(2*mid-2*k/3)*v+.2f*v*v;
   float span=(b-a)*inv;
-  if (!m->cone.y) return span*mass;
+  if (!m->cone.y && !w->exclusion_count) return span*mass;
   float seed=m->cone.z*.618034f;
   seed=TAU*(seed-floorf(seed));
   float sum=0;
+  if (w->exclusion_count) {
+    unsigned n=bound(ceilf(24*m->cone.y),16,24);
+    for (unsigned j=0;j<n;j++) {
+      float u=lerp(a,b,(j+phase)/n);
+      float keep=pt_exclude(w,r.o+r.d*((u-t)*inv));
+      if (!keep) continue;
+      float sm=sq(k-u*u);
+      sum+=keep*(m->cone.y ? lerp(sm,filament(h+d*u,m->cone.x,seed),m->cone.y) : sm);
+    }
+    return span*(sum/n);
+  }
   for (unsigned j=0;j<24;j++)
     sum+=filament(h+d*lerp(a,b,(j+phase)/24),m->cone.x,seed);
   return span*lerp(mass,sum/24,m->cone.y);
@@ -477,7 +489,7 @@ V pt_mist_trans(const World *w,Ray r,float end,float time,float phase) {
   for (unsigned j=0;j<w->mists;j++) {
     const Object *o=w->objects+w->lights[w->count-1-j];
     float u=phase+.618034f*j;
-    tau+=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u),NULL);
+    tau+=o->m.medium.xyz*mist_column(w,o,r,end,time,u-floorf(u),NULL);
   }
   return exp3(-tau);
 }
@@ -489,7 +501,7 @@ void pt_mist(const World *w,Ray r,float end,float time,Net n,unsigned turn,
   for (unsigned j=0;j<w->mists;j++) {
     const Object *o=w->objects+w->lights[w->count-1-j];
     float u=phase+.618034f*j,t_mid=0.f;
-    V optical=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u),&t_mid);
+    V optical=o->m.medium.xyz*mist_column(w,o,r,end,time,u-floorf(u),&t_mid);
     V src=o->m.base.xyz;
     // (1-T_m)*mix(S_m, L_f, f_m) + T_m*mix(L_bg, L_f, f_hit) equals exact
     // front-fog, mist, and back-fog compositing without double-counting fog.

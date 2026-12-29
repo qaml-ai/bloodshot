@@ -231,7 +231,7 @@ V pt_corona(const World *w,Ray r,float length,float pitch,unsigned s,unsigned st
 unsigned pt_limb(const Exposure *e,unsigned x,unsigned y,unsigned count) {
   const World *w=e->world;
   const float *c=w->c;
-  Lens pin=pt_lens(c,.5f);
+  Lens pin=pt_lens(w,.5f);
   V axis=unit(axis_ray(pin,x+.5f,y+.5f,e->width,e->height));
   bool edge=false;
   if (w->orbit) {
@@ -251,7 +251,7 @@ unsigned pt_limb(const Exposure *e,unsigned x,unsigned y,unsigned count) {
     V delta=m->origin.xyz-pin.eye,mid=cross(delta,axis);
     float width=2*pin.slope*norm(delta)/e->height,sweep=0;
     if (c[BS_CAM_CLOSE_TAN_HALF_FOV]) for (int k=0;k<2;k++) {
-      Lens end=pt_lens(c,k);
+      Lens end=pt_lens(w,k);
       V dir=unit(axis_ray(end,x+.5f,y+.5f,e->width,e->height));
       sweep=hi(sweep,norm(cross(m->origin.xyz-end.eye,dir)-mid));
     }

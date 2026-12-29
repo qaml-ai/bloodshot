@@ -1,4 +1,4 @@
-/// Measure actual MetalRT point spreads before reconstruction or grading.
+/// Measure traced point spreads before reconstruction or grading.
 namespace bloodshot
 
 priv fn pin_camera() -> Camera3D {
@@ -61,7 +61,7 @@ priv fn pin_spread(pixels: [f32], cx: u64, cy: u64, dx: f32, dy: f32) -> PinSpre
 }
 
 test "bloodshot.optics: spherical parity, barrel transmission and vertical squeeze in traced pinlights" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() == 2u8 { return }
     provide { Host, std.sys.SystemStdio } {
         let c = pin_camera()
         let base = pin_exposure(c,0.0,0.0)?
@@ -85,7 +85,7 @@ test "bloodshot.optics: spherical parity, barrel transmission and vertical squee
 }
 
 test "bloodshot.optics: tilted focus meets the corner lamp and sensor shift preserves projection" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() == 2u8 { return }
     provide { Host } {
         let c = pin_camera()
         // At the corner z=1+(2.25+1.4167)*9/11=4. The centre stays defocused.

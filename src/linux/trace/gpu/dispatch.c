@@ -477,9 +477,23 @@ static void note_cpu_fallback(const char *reason,const char *detail) {
 const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   const char *mode=getenv("BLOODSHOT_TRACE");
   *active=false;
+  s->optix=false;
   if (mode && !strcmp(mode,"cpu")) return NULL;
   bool force=mode && !strcmp(mode,"wgpu");
+#ifdef __linux__
+  bool optix=mode && !strcmp(mode,"optix");
+  if (mode && !force && !optix && strcmp(mode,"auto")) return "BLOODSHOT_TRACE must be auto, cpu, optix or wgpu";
+  if (!force) {
+    const char *failure=pt_optix(e,optix,active);
+    s->optix=*active;
+    if (optix || *active) return failure;
+    // A missing module preserves normal wgpu selection. On a setup or
+    // launch error restart the exposure with the reference tracer.
+    if (failure) { note_cpu_fallback("OptiX",failure); return NULL; }
+  }
+#else
   if (mode && !force && strcmp(mode,"auto")) return "BLOODSHOT_TRACE must be auto, cpu or wgpu";
+#endif
   Layout layout;
   const char *err=pt_layout(e,&layout);
   if (err) {

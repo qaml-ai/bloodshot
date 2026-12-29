@@ -1,0 +1,45 @@
+/// Directional photons use the same post-pass for Linux CPU and OptiX.
+namespace bloodshot
+
+// White Lambertian card, near-lossless glass between it and the sun, camera
+// in the clear gap. Pi beam-normal irradiance gives unit radiance for any
+// disk radius. A second backward contribution would double the finite sun.
+priv fn linux_sun_card(radius: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 0.5), target: v3(0.0, 0.0, 0.0), focus_distance: 0.5, fov_y_deg: 40.0 },
+        Trace3D { sample_key: .Some(83u64), spp: 16u32, bounces: 2u32, photons: 65536u32, sun_caustics: true, firefly_limit: 0.0 })
+    s.instance(panel, Transform3D {}.scaled(3.0, 3.0, 1.0),
+        Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0 })
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.0)).scaled(2.0, 2.0, 1.0),
+        Material3D { ior: 1.001, transmission: 1.0, thin_thickness: 0.001 })
+    s.directional(panel, v3(0.0, 0.0, -1.0), radius, v3(std.f32.PI, std.f32.PI, std.f32.PI))
+    trace_size(g, s, 8u32, 8u32)?
+}
+
+test "bloodshot.gpu: Linux directional photons conserve flux, focus through glass and respect occlusion" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if (std.sys.Env.var("BLOODSHOT_OPTIX_ROLE") ?? "") == "sun" {
+            let bare = sun_caustic_probe(0u32, false, false, false)?
+            let off = sun_caustic_probe(65536u32, false, true, false)?
+            let on = sun_caustic_probe(65536u32, true, true, false)?
+            let roof = sun_caustic_probe(65536u32, true, true, true)?
+            assert bare.x > 2.0 && off.x < 0.001 && roof.x < 0.01
+            assert on.x > 3.0 * bare.x && on.x > 10.0 * on.y
+            let narrow = linux_sun_card(0.0)?
+            let wide = linux_sun_card(25.0)?
+            let replay = linux_sun_card(25.0)?
+            assert (frame_mean_rgb(narrow.view_of()).x - 1.0).abs() < 0.1
+            assert (frame_mean_rgb(wide.view_of()).x - 1.0).abs() < 0.1
+            assert linux_light_tree_bits_eq(wide.view_of(), replay.view_of())
+            return
+        }
+        let _ = optix_spawn("sun", "cpu", "/nonexistent-bloodshot-optix.so")?
+        if std.sys.Env.var("BLOODSHOT_OPTIX_LIB") is .Some(library) {
+            let log = optix_spawn("sun", "optix", library)?
+            assert log.contains("trace: optix 8x8") && log.contains("rays, host shading") && !log.contains("trace: CPU")
+        }
+    }
+}

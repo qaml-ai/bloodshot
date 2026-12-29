@@ -85,6 +85,8 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   const World *w=e->world;
   const Bank *bank=w->bank;
   if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
+  if (w->exclusion_count) return "Scene3D volume exclusion boxes are unsupported on wgpu";
+  if (w->cryo) return "Scene3D cryo fields are unsupported on wgpu";
   if (w->mediums) return "Scene3D Medium3D is unsupported on wgpu";
   if (w->alpha) return "Scene3D alpha_map is unsupported on wgpu";
   if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
@@ -102,11 +104,19 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     const char *mode=getenv("BLOODSHOT_TRACE");
     if (!mode || strcmp(mode,"wgpu")) return "Scene3D matte AOV is unsupported on wgpu";
   }
-  for (unsigned j=0;j<w->count;j++)
+  for (unsigned j=0;j<w->count;j++) {
+    if (w->objects[j].m.finish.w==BS_DRAW_LENS)
+      return "Scene3D lens controls are unsupported on wgpu";
+    if (w->glass && w->c[BS_CAM_PHOTONS]>0 && w->objects[j].m.finish.w==BS_DRAW_DIRECTIONAL &&
+        w->objects[j].m.lamp.z>0 && w->objects[j].m.cone.x<1)
+      return "Scene3D finite sun caustics are unsupported on wgpu";
     if (mat_ext_active(w->objects[j].ext,w->objects[j].mask!=0u))
       return "Scene3D MatExt is unsupported on wgpu";
+  }
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
   if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
+  const char *berr=pt_ensure_bvh((World *)w);
+  if (berr) return berr;
   *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8};
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
@@ -281,12 +291,18 @@ static const char *atlas(Compute *g,TraceBuffers *b,const World *w,const Layout 
     unsigned y=p ? p->height : sky ? sky->height : 0;
     unsigned levels=p ? p->levels : sky!=NULL;
     for (unsigned k=0;k<levels;k++) {
-      const V *in=p ? p->pixels[k] : sky->pixels;
+      const V *in=(p && !p->f16) ? p->pixels[k] : (!p ? sky->pixels : NULL);
+      const PtHalf4 *inh=(p && p->f16) ? p->half_pixels[k] : NULL;
       size_t i=0;
       while (i<x*y) {
         size_t n=window-filled;
         if (n>x*y-i) n=x*y-i;
-        if (p) {
+        if (inh) {
+          for (size_t q=0;q<n;q++) {
+            V c=pt_half4_load(inh[i+q]);
+            buf[filled+q]=(V4){c.x,c.y,c.z,0};
+          }
+        } else if (p) {
           for (size_t q=0;q<n;q++)
             buf[filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,0};
         } else {

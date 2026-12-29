@@ -114,6 +114,7 @@ priv fn linux_aov_spawn(spec: LinuxTraceChild) -> str
     if spec.filter.len() > 0 { pairs.push(("BLOODSHOT_AOV", spec.filter.clone())) }
     if spec.gpu_info { pairs.push(("BLOODSHOT_GPU_INFO", "1")) }
     if spec.disable_vulkan {
+        pairs.push(("BLOODSHOT_OPTIX_LIB", "/nonexistent-bloodshot-optix.so"))
         pairs.push(("VK_DRIVER_FILES", "/nonexistent-bloodshot-icd.json"))
         pairs.push(("VK_ICD_FILENAMES", "/nonexistent-bloodshot-icd.json"))
     }

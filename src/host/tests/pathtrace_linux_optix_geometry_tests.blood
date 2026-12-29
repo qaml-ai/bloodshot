@@ -1,0 +1,78 @@
+/// Run the reference geometry fixtures inside the forced OptiX child.
+/// A groom changes the packed vertex and index ranges between two reads
+/// of the same moving edge. Compare the whole linear plate on replay.
+namespace bloodshot
+
+priv fn optix_check_geometry() needs { Host } fails { Error } {
+    let edge = expose_edge(0.5, false, 0.0, 64u32)?
+    let g = Geometry3D {}
+    let hair = crossing_groom(mut g, false)?
+    let back = g.add(Mesh3D.panel())
+    let shaft = groom_picture(g, hair, back)?
+    let left = 0.0f32
+    let right = 0.0f32
+    for y in 6..26 {
+        for x in 0..32 {
+            let i = 4 * (32 * y + x)
+            assert (shaft[i] + shaft[i + 1] - 1.0).abs() < 0.001
+            if x < 16 { left += shaft[i] } else { right += shaft[i] }
+        }
+    }
+    assert left > 7.0 && right > 7.0
+
+    // Nine matrix keys track a circular arc. Two affine endpoints instead
+    // sweep through the half-radius band at the centre of the exposure.
+    let angle = std.f32.PI / 3.0
+    let arc = spin_tab_render(true, false, angle)?
+    let chord = spin_tab_render(false, false, angle)?
+    assert sample_x_band(arc.view_of(), 0.84) > 0.02
+    assert sample_x_band(arc.view_of(), 0.42) < 0.001
+    assert sample_x_band(chord.view_of(), 0.84) < 0.001
+    assert sample_x_band(chord.view_of(), 0.42) > 0.02
+
+    linux_spheres_check_ellipsoids_blur_and_tint()?
+    linux_spheres_check_shading_shadows_and_masks()?
+
+    let replay = expose_edge(0.5, true, 0.0, 64u32)?
+    for i in 0..edge.len() { assert edge[i].to_bits() == replay[i].to_bits() }
+    // At each column the red coverage is the time the moving edge spends
+    // to the right of its centre. The edge travels exactly sixteen pixels.
+    for x in 0..48 {
+        let total = 0.0f32
+        for y in 2..30 { total += edge[4 * (48 * y + x)] }
+        assert (total / 28.0 - ui.clamp01((31.5 - x.to_f32()) / 16.0)).abs() < 0.024
+    }
+}
+
+// Changing framing and material must change pixels without rebuilding.
+// Moving the instance rebuilds only the top level. Replacing the vertices
+// with an equally sized plane invalidates both levels, including on rewind.
+priv fn optix_card(origin: f32, shift: f32, red: f32, eye: f32, width: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let mesh = Mesh3D.panel()
+    for i in 0..mesh.positions.len() { mesh.positions[i] = mesh.positions[i].add(v3(origin, 0.0, 0.0)) }
+    let panel = g.add(move mesh)
+    let s = Scene3D {}
+    s.begin(Camera3D {
+        eye: v3(eye, 0.0, 3.0), target: v3(eye, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 2.0,
+    }, Trace3D { sample_key: .Some(7u64), spp: 4u32, bounces: 1u32, environment: v3(0.0, 0.0, 1.0) })
+    s.instance(panel, Transform3D.at(v3(shift, 0.0, 0.0)), Material3D { emission: v3(red, 0.0, 0.0) })
+    trace_size(g, s, width, 8u32)?
+}
+
+priv fn optix_check_reuse() needs { Host } fails { Error } {
+    let a = optix_card(0.0, 0.0, 1.0, 0.0, 8u32)?
+    assert a[0] == 1.0 && a[2] == 0.0
+    let sky = optix_card(0.0, 0.0, 1.0, 5.0, 16u32)?
+    assert sky[0] == 0.0 && sky[2] == 1.0
+    let tint = optix_card(0.0, 0.0, 0.25, 0.0, 8u32)?
+    assert tint[0] == 0.25 && tint[2] == 0.0
+    let moved = optix_card(0.0, 5.0, 1.0, 0.0, 16u32)?
+    assert linux_light_tree_bits_eq(moved.view_of(), sky.view_of())
+    let back = optix_card(0.0, 0.0, 1.0, 0.0, 8u32)?
+    assert linux_light_tree_bits_eq(back.view_of(), a.view_of())
+    let offset = optix_card(5.0, 0.0, 1.0, 0.0, 16u32)?
+    assert linux_light_tree_bits_eq(offset.view_of(), sky.view_of())
+    let replay = optix_card(0.0, 0.0, 1.0, 0.0, 8u32)?
+    assert linux_light_tree_bits_eq(replay.view_of(), a.view_of())
+}

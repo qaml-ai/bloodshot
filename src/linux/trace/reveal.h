@@ -301,7 +301,7 @@ static void reveal_row(void *ptr, unsigned row_idx) {
 
 void pt_reveal_apply(const Exposure *e, const PtReveal *rev) {
   if (!e || !rev || rev->mode == PtRevealOff || !e->guide || !e->roi_w || !e->roi_h) return;
-  const Lens lens = pt_lens(e->world->c, 0.5f);
+  const Lens lens = pt_lens(e->world, 0.5f);
   const float step = 2.f * lens.slope / (float)e->height;
   RevealJob job = {
     .e = e,

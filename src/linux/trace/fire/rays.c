@@ -1,9 +1,15 @@
 #include "domain.h"
+#include "../exclude.h"
 #include "../air.h"
 
 static inline V4 field(const Fire *f,V p,float t) {
   Size3 n=f->box.n,full={2*n.x,2*n.y,2*n.z};
   return tween(f->heat[0],f->heat[1],stencil(full,2*p+.5f),t);
+}
+static inline V4 thermal_sample(const Fire *f,V p,float time) {
+  V4 c=field(f,p,time);
+  if (c.w>.0001f) c.xyz+=sample4(f->scatter,stencil(f->box.n,p)).xyz;
+  return c;
 }
 float pt_soot(const World *w,V p,V d,float end,float time,float phase) {
   Chord h=pt_thermal_chord(w->c,(Ray){p,d},end);
@@ -11,15 +17,20 @@ float pt_soot(const World *w,V p,V d,float end,float time,float phase) {
   const Fire *f=w->fire;
   float step=(h.end-h.start)/9,mass=0;
   V start=grid(f->box,p+d*(h.start+step*phase)),delta=step*d/f->box.pitch;
-  for (int i=0;i<9;i++)
-    mass+=field(f,start+i*delta,time).w;
+  for (int i=0;i<9;i++) {
+    float keep=w->exclusion_count ? pt_exclude(w,p+d*(h.start+step*(i+phase))) : 1.f;
+    mass+=field(f,start+i*delta,time).w*keep;
+  }
   return expf(-mass*step);
 }
+#include "../cryo.h"
+
 // Emission over one step integrates to E*(1-T)/sigma, approaching E*ds
 // as sigma goes to zero. Integrate each segment on the real ray, BEFORE
 // a pane can rebase the apparent ray to the other side of its front face.
-void pt_flame(const World *w,Ray r,float end,float time,float phase,V share,V *weight,V *sum) {
-  Chord h=pt_thermal_chord(w->c,r,end);
+void pt_flame(const World *w,Ray r,float end,float time,float phase,V share,float pitch,float width,V *weight,V *sum) {
+  Chord h=w->fire ? pt_thermal_chord(w->c,r,end) : (Chord){0};
+  if (w->cryo && cryo_segment(w,r,end,time,phase,share,pitch,width,h,weight,sum)) return;
   if (h.end<=h.start) return;
   if (peak(share)<=0) {
     *weight*=pt_soot(w,r.o,r.d,end,time,phase);
@@ -33,8 +44,8 @@ void pt_flame(const World *w,Ray r,float end,float time,float phase,V share,V *w
   float ds=length/n,t=1;
   for (unsigned j=0;j<n;j++) {
     V p=start+(j+phase)*step;
-    V4 c=field(f,p,time);
-    if (c.w>.0001f) c.xyz+=sample4(f->scatter,stencil(f->box.n,p)).xyz;
+    V4 c=thermal_sample(f,p,time);
+    if (w->exclusion_count) c*=pt_exclude(w,r.o+r.d*(h.start+(j+phase)*ds));
     float tau=ds*c.w,tr=expf(-tau);
     float span=tau<.001f ? ds*(1-.5f*tau) : (1-tr)/hi(1.e-8f,c.w);
     light+=c.xyz*(t*span);
@@ -44,6 +55,7 @@ void pt_flame(const World *w,Ray r,float end,float time,float phase,V share,V *w
   *weight*=t;
 }
 float pt_cone(const Lobes *l,V view,V d) {
+  if (l->fiber) return 0;
   float slope=lo(l->alpha.x,l->alpha.y);
   if (l->coat>0) slope=lo(slope,l->gloss);
   return (1-smooth(.028f,.103f,slope))*smooth(.813f,.956f,dot(reflect(-view,l->frame.z),d));
@@ -77,6 +89,7 @@ V pt_thermal(const World *w,const Surface *s,const Lobes *l,V view,Net n,unsigne
   V filter=pt_visibility_from(w,p,d,length,time,start,0);
   if (peak(filter)<=0) return rgb(0);
   float t=pt_soot(w,p,d,length,time,draw(n,dim+3));
+  if (w->cryo) t*=expf(-pt_cryo_tau(w,p,d,length));
   if (haze(w->c)) t*=pt_air(w->c,p,d,length,hash32(n.seed+n.sample*53+dim));
   Response r=pt_eval(l,d);
   // The central lobe of a mirror is resolved by the actual continuation.

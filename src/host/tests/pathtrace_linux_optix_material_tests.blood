@@ -1,0 +1,65 @@
+/// Run in the driver-selection child so a CPU fallback cannot mask an
+/// unsupported material in forced OptiX mode. Use the Linux reference
+/// probes for the same geometry, sensor and linear-light measurements.
+namespace bloodshot
+
+priv fn optix_absorption() -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let slab = g.add(Mesh3D.slab(v3(4.0, 4.0, 0.2), 0.0))
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 4.0 },
+        Trace3D { sample_key: .Some(37u64), spp: 96u32, bounces: 6u32, firefly_limit: 0.0 },
+    )
+    s.instance(slab, Transform3D {}, Material3D {
+        ior: 1.5, transmission: 1.0, abbe: 64.2, sigma_a: v3(0.0, 5.0, 10.0),
+    })
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.5)).scaled(4.0, 4.0, 1.0),
+        Material3D { emission: v3(1.0, 1.0, 1.0), light_group: 3u8 })
+    trace_size(g, s, 8u32, 8u32)?
+}
+
+priv fn optix_check_material() needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(4.0, 4.0, 0.2), 0.0))
+    // The panel's U axis is horizontal. Flipping the sign swaps the
+    // stretch axes under a light offset along U.
+    let shot = LinuxMaskShot { sun: v3(0.6, 0.0, 1.0), spp: 8u32 }
+    let metal = Material3D { albedo: v3(0.9, 0.9, 0.9), metallic: 1.0, roughness: 0.3 }
+    let along = linux_masks_panel(g, panel, Material3D { anisotropy: 0.9, ..metal.clone() }, shot)?
+    let across = linux_masks_panel(g, panel, Material3D { anisotropy: -0.9, ..metal }, shot)?
+    assert along.x > 0.1 && along.x > 3.0 * across.x
+
+    // A 0.2-unit slab has optical depths 0, 1 and 2. At normal incidence
+    // the two surfaces transmit about 92% before absorption.
+    let a = optix_absorption()?
+    let m = linux_masks_mean(a.view_of(), 8u32, 8u32)
+    assert (m.x - 0.92).abs() < 0.04
+    assert (m.y - 0.34).abs() < 0.03 && (m.z - 0.125).abs() < 0.02
+    let clear = linux_masks_glass_probe(g, slab, Transform3D {}, panel,
+        Material3D { ior: 1.5, transmission: 1.0 }, -2.5, 0.55, 3.0, 6.0, 64u32)?
+    let frosted = linux_masks_glass_probe(g, slab, Transform3D {}, panel,
+        Material3D { ior: 1.5, transmission: 1.0, transmission_roughness: 0.5 },
+        -2.5, 0.55, 3.0, 6.0, 64u32)?
+    assert clear > frosted + 0.5 && frosted > 0.01
+    let (red, green) = thin_furnace(0.0, v3(100.0, 0.0, 0.0), 0.01)?
+    assert (red - 0.3841).abs() < 0.015 && (green - 1.0).abs() < 0.01
+
+    // Material extension masks and random-walk SSS use the shared
+    // integrator. Keep OptiX traversal active for their world-space rays.
+    let white = linux_masks_solid(mut g, 255u8, 255u8, 255u8, 255u8)?
+    let tint = linux_masks_solid(mut g, 255u8, 25u8, 25u8, 255u8)?
+    linux_masks_pair(g, panel, "OptiX specular tint",
+        Material3D { albedo: v3(0.0, 0.0, 0.0), roughness: 0.2, base_ior: 2.0 },
+        MaterialMasks3D { specular_tint: white.rgb() }, MaterialMasks3D { specular_tint: tint.rgb() },
+        LinuxMaskShot { spp: 8u32 }, 0.2)?
+    let backlit = sss_backlit_slab(Material3D {
+        albedo: v3(0.75, 0.12, 0.08), base_ior: 1.0, subsurface: 1.0,
+        subsurface_radius: v3(0.05, 0.01, 0.005), subsurface_random_walk: true,
+    }, 0.04)?
+    assert backlit.x > 0.1 && backlit.x > backlit.y && backlit.y > backlit.z
+    let replay = optix_absorption()?
+    linux_masks_bit_eq(a.view_of(), replay.view_of(), "OptiX glass replay")?
+}

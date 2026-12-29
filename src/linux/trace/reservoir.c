@@ -74,7 +74,7 @@ const char *pt_seed_di(Exposure *e) {
   e->fields=pt_fields(e);
   e->di=calloc(n*e->fields,sizeof(Reservoir));
   if (!e->di) return "cannot allocate Scene3D direct-light reservoirs";
-  Seed ctx={e,pt_lens(e->world->c,.5f)};
+  Seed ctx={e,pt_lens(e->world,.5f)};
   bs_rows(e->height,seed_row,&ctx);
   return NULL;
 }

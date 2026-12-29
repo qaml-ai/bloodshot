@@ -2,8 +2,11 @@
 // always by bytes, including the sampled suffix (never by address or tick).
 #include "fire.h"
 #include "maps.h"
+#include "exclude.h"
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
+static _Atomic uint64_t g_next_bank_id;
 
 static bool integer(float x,float a,float b) {
   return x>=a && x<=b && x==floorf(x);
@@ -63,14 +66,15 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
       return "Scene3D paint outside [0,1]";
     Mesh m={.span=b->meshes[last].span};
-    if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
+    pt_mesh_bounds(&m,tail,in.i);
     pt_free_tree(&b->meshes[last].tree);
     b->meshes[last]=m;
     memcpy(b->vertices+cut,tail,4*(nv-cut));
     b->version++;
     return NULL;
   }
-  Bank next={.nv=nv,.packed_nv=nv,.ni=ni,.ns=ns,.version=b->version+1,.prefix=b->version+1};
+  uint64_t bid=b->id ? b->id : atomic_fetch_add_explicit(&g_next_bank_id,1,memory_order_relaxed)+1;
+  Bank next={.nv=nv,.packed_nv=nv,.ni=ni,.ns=ns,.id=bid,.version=b->version+1,.prefix=b->version+1};
   next.vertices=malloc(nv*4ull);
   next.indices=malloc(ni*4ull);
   next.spans=malloc(ns*4ull);
@@ -104,7 +108,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     }
     Mesh *m=next.meshes+k/4;
     m->span=(Span){s[k],s[k+1],s[k+2],s[k+3]};
-    if (!pt_mesh(m,next.vertices+8*s[k],in.i)) goto oom;
+    pt_mesh_bounds(m,next.vertices+8*s[k],in.i);
   }
   clear(b);
   *b=next;
@@ -177,12 +181,13 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       return "expected consecutive raw Scene3D history";
     if (s->bank.deform && (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES]))
       return "shutter meshes require spatial paths without guide reuse";
-    bool plume=false,contact=false,fog=false,burst=false;
-    unsigned jets=0;
+    bool plume=false,contact=false,fog=false,burst=false,lens=false;
+    unsigned jets=0,exclusions=0;
     for (unsigned k=CameraWords;k<stride;k+=DrawWords) {
       const float *q=c+k;
       if (!integer(q[BS_DRAW_MESH_SLOT],0,s->bank.ns/4-1)) return "invalid Scene3D mesh id";
-      if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && (s->bank.spans[4*(unsigned)q[BS_DRAW_MESH_SLOT]+1]&GroomBit)) {
+      if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_FOG && q[BS_DRAW_KIND_SLOT]!=BS_DRAW_LENS &&
+          (s->bank.spans[4*(unsigned)q[BS_DRAW_MESH_SLOT]+1]&GroomBit)) {
         if (q[BS_DRAW_KIND_SLOT]!=BS_DRAW_INSTANCE || q[BS_DRAW_FIRE_SLOT]) return "Scene3D groom requires a non-burning surface";
         if (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES] || p[BS_CAM_HISTORY_EXTRA])
           return "grooms require spatial paths without guide reuse";
@@ -191,6 +196,14 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       Material m;
       memcpy(&m,q,sizeof m);
       Material mv=m;
+      if (m.finish.w==BS_DRAW_LENS) {
+        if (lens || m.cone.x<0 || m.cone.x>1.5f || m.cone.y<1 || m.cone.y>4 ||
+            fabsf(m.cone.z)>1.4f || fabsf(m.cone.w)>1.4f || fabsf(m.lamp.x)>1 || fabsf(m.lamp.y)>1)
+          return "invalid Scene3D lens settings";
+        lens=true;
+        // These two rows describe the camera, never texture bindings.
+        mv.cone=mv.lamp=(V4){0};
+      }
       if (m.finish.w==BS_DRAW_FOG) mv.media=mv.scatter=mv.fuzz=mv.surface=(V4){0};
       char why[256];
       if (!pt_material_validate(&mv, why, sizeof why)) {
@@ -231,7 +244,9 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
             m.cone.w<=0 || m.cone.w>8 || dot(m.base.xyz,m.base.xyz)<1.e-8f)
           return "invalid Scene3D burst stream, gain, reach or time";
       }
-      if (m.finish.w==BS_DRAW_PLUME) {
+      if (m.finish.w==BS_DRAW_PLUME && m.detail.x==BS_PLUME_EXCLUDE_BOX) {
+        if (++exclusions>BS_EXCLUDE_BOX_MAX) return "Scene3D expects at most 16 exclusion boxes";
+      } else if (m.finish.w==BS_DRAW_PLUME) {
         burst=m.optic.w>0;
         if (plume) return "Scene3D expects one plume per bounded domain";
         if (m.detail.y!=sat(m.detail.y)) return "invalid Scene3D burst breakup";
@@ -289,7 +304,8 @@ static Box box_transform(Box b,Pose p) {
 }
 const char *pt_world(World *w,Scene *s,const float *c) {
   uint32_t count=(s->stride-CameraWords)/DrawWords;
-  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count,.fog3=(V4){0.f,0.f,0.f,0.02f},.reveal=s->reveal.mode!=0u};
+  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count,.fog3=(V4){0.f,0.f,0.f,0.02f},
+             .pupil=(V4){0,1,0,0},.reveal=s->reveal.mode!=0u};
   // Jitter already integrates a film pixel. Prefilter the remaining
   // stratum (two samples per axis), not another whole film pixel per ray.
   // The angular pitch multiplies forward depth, not slant distance. Keep
@@ -315,6 +331,11 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     Material *m=&o->m;
     memcpy(m,c+CameraWords+j*DrawWords,sizeof *m);
     int kind=m->finish.w;
+    if (kind==BS_DRAW_LENS) {
+      w->pupil=(V4){m->cone.x,1.f/m->cone.y,tanf(m->cone.w),tanf(m->cone.z)};
+      w->shift=(V2){m->lamp.x,-m->lamp.y};
+      m->cone=m->lamp=(V4){0};
+    }
     if (s->mat_ext && kind==BS_DRAW_INSTANCE) o->ext=pt_mat_ext_lookup(s->mat_ext,j);
     o->open=(Pose){{m->x.xyz,m->y.xyz,m->z.xyz},m->origin.xyz};
     o->close=(Pose){{m->close_x.xyz,m->close_y.xyz,m->close_z.xyz},m->close_origin.xyz};
@@ -323,11 +344,16 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     o->dual=dual(o->open.b);
     o->mesh=(uint32_t)m->finish.z;
     bool hidden=kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK || (kind==BS_DRAW_SPOT && m->lamp.w>0);
-    bool field=kind==BS_DRAW_FOG || kind==BS_DRAW_POINT_LIGHT || kind==BS_DRAW_DIRECTIONAL || kind==BS_DRAW_PLUME ||
-               kind==BS_DRAW_BURST_JET || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS ||
+    bool field=kind==BS_DRAW_LENS || kind==BS_DRAW_FOG || kind==BS_DRAW_POINT_LIGHT ||
+               kind==BS_DRAW_DIRECTIONAL || kind==BS_DRAW_PLUME ||
+               kind==BS_DRAW_BURST_JET || kind==BS_DRAW_MIST || kind==BS_DRAW_CONTACT_SHADOWS || kind==BS_DRAW_CRYO ||
                (kind==BS_DRAW_SPOT && m->lamp.w==2) ||
                ((kind==BS_DRAW_STUDIO_LIGHT || kind==BS_DRAW_SILK) && m->lamp.w==0);
     if (kind==BS_DRAW_MIST) w->lights[count-1-w->mists++]=j;
+    if (kind==BS_DRAW_CRYO) {
+      const char *err=pt_cryo_add(w,m);
+      if (err) { free(boxes); return err; }
+    }
     if (kind==BS_DRAW_CONTACT_SHADOWS) { w->contact_range=m->cone.x; w->contact_loss=m->cone.y; }
     if (kind==BS_DRAW_FOG) {
       w->fog0=m->cone;
@@ -344,7 +370,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     bool panel_light=kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT ||
                      kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK;
     if (panel_light && m->cone.y>0.f) o->mask&=~(uint32_t)Shadow;
-    Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
+    Box local=w->bank->meshes[o->mesh].bounds;
     boxes[j]=box_transform(local,o->open);
     if (o->moves) {
       if (m->close_origin.w==BS_MOTION_SRT) {
@@ -358,7 +384,10 @@ const char *pt_world(World *w,Scene *s,const float *c) {
       }
     }
     if (kind==BS_DRAW_REGOLITH && m->medium.w<=1) w->orbit=o;
-    if (kind==BS_DRAW_PLUME) w->pilot=m;
+    if (kind==BS_DRAW_PLUME) {
+      if (m->detail.x==BS_PLUME_EXCLUDE_BOX) pt_exclusion_box(w,o);
+      else w->pilot=m;
+    }
     w->alpha|=pt_alpha_binding(m)!=0.f;
     w->holdout|=pt_is_holdout(m);
     w->glass|=m->medium.w>1;
@@ -420,11 +449,11 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     if (err) { free(boxes); return err; }
     for (unsigned j=0;j<count;j++) if (w->objects[j].canopy) {
       const Object *o=w->objects+j;
-      boxes[j]=box_transform(node_box(o->canopy->tree.nodes[0]),o->open);
+      boxes[j]=box_transform(o->canopy->bounds,o->open);
     }
   }
-  if (!pt_build(&w->tree,boxes,count)) goto oom;
-  free(boxes);
+  w->boxes=boxes;
+  boxes=NULL;
   if (total>0 && !w->stellar && w->light_count>1) {
     unsigned sun=w->light_count,n_sun=0;
     bool has_dir=false;
@@ -487,9 +516,11 @@ void pt_release(World *w) {
     }
   }
   pt_free_tree(&w->tree);
+  free(w->boxes);
   free(w->null_vols);
   free(w->light_tree);
   free(w->cache);
+  free(w->cryo);
   free(w->lights);
   free(w->objects);
 }

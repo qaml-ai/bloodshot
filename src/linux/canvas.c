@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "../mac/err_shared.h"
 #include "negative.h"
+#include "trace/timing.h"
 #include "../mac/negative_exr.h"
 #include "../gpu/pathtrace_overrides.h"
 #include "../gpu/pathtrace_mat_ext_abi.h"
@@ -32,7 +33,8 @@ typedef struct {
   Picture pictures[ChildMax];
   WGPUDevice device;
   WGPUComputePipeline pipeline, warp;
-  WGPUBuffer sum, output, params, canvas, plate, filtered, staging;
+  WGPUBuffer sum, output, params, canvas, plate, filtered, staging, readback[2];
+  uint8_t *check;
   uint32_t w, h;
   Routes routes;
 } Resources;
@@ -93,7 +95,9 @@ static void reset(void) {
   drop_pictures();
   clear_pipelines();
   release_routes(&gpu.routes);
-  const WGPUBuffer bufs[] = {gpu.staging, gpu.filtered, gpu.plate, gpu.canvas,
+  free(gpu.check);
+  const WGPUBuffer bufs[] = {gpu.readback[0], gpu.readback[1], gpu.staging,
+                             gpu.filtered, gpu.plate, gpu.canvas,
                              gpu.sum, gpu.output, gpu.params};
   bs_canvas_release_wgpu(gpu.warp, gpu.pipeline, bufs,
                          sizeof bufs / sizeof bufs[0], gpu.device);
@@ -185,7 +189,9 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
   bool print = frame.film.active &&
                (frame.params.flags & BS_CANVAS_RESOLVE_MASK) == BS_CANVAS_RESOLVE_MASK;
   if (print) {
+    double stamp=pt_timer();
     const char *error = bs_develop_print(&frame.film,frame.cinema,frame.params.seed);
+    pt_elapsed(&stamp,"grade");
     if (error) { fail(error); return; }
   }
   WGPUQueue q = wgpuDeviceGetQueue(device);
@@ -207,7 +213,8 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
     return;
   }
   if ((frame.params.flags & BS_CANVAS_RESOLVE_MASK) == BS_CANVAS_RESOLVE_MASK) {
-    bs_canvas_copy_output(encoder, gpu.output, frame.params.stride, target, w, h);
+    if (!(frame.film.traced && frame.film.scene.optix))
+      bs_canvas_copy_output(encoder, gpu.output, frame.params.stride, target, w, h);
     frame.ready = true;
   }
   frame.drawn = true;
@@ -512,12 +519,59 @@ uint64_t bloodshot_canvas_negative(uint32_t w, uint32_t h, const uint8_t *path, 
 extern uint64_t bloodshot_cinema_post_slice(uint8_t *, uint64_t, uint32_t,
                                                uint32_t, const float *,
                                                uint64_t, uint32_t);
+
+// GB10 occasionally returned cache lines of the previous frame from a
+// mapped Vulkan copy even after waiting for the UI submission. Confirm the
+// packed BGRA8 against a second independent transfer. Never publish a frame
+// when successive reads of the same immutable shutter don't converge.
+static bool shutter_copy(Compute *loan, unsigned slot, uint8_t *pixels, size_t size) {
+  if (!gpu.readback[slot])
+    gpu.readback[slot] = buffer(gpu.device, size, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+  WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu.device, NULL);
+  bool ok = enc && gpu.readback[slot] &&
+            bs_read(loan, enc, (Storage){gpu.output, size},
+                    (Storage){gpu.readback[slot], size}, pixels, size);
+  if (enc) wgpuCommandEncoderRelease(enc);
+  return ok;
+}
+static uint64_t read_shutter(uint8_t *out) {
+  double stamp=pt_timer();
+  wgpuDevicePoll(gpu.device, true, NULL);
+  pt_elapsed(&stamp,"shutter_wait");
+  size_t pitch = 4ull * frame.params.stride, row = 4ull * frame.w;
+  size_t size = pitch * frame.h;
+  // prepare() drops these buffers on size or device changes.
+  if (!gpu.check) gpu.check = malloc(size);
+  if (!gpu.check) return fail("cannot allocate shutter verification buffer");
+  uint8_t *pixels = pitch == row ? out : malloc(size);
+  if (!pixels) return fail("cannot allocate padded shutter readback");
+  Compute loan = {.device = gpu.device, .queue = wgpuDeviceGetQueue(gpu.device)};
+  bool ok = false;
+  if (shutter_copy(&loan, 0, pixels, size)) {
+    for (unsigned i=1; i<=3; ++i) {
+      if (!shutter_copy(&loan, i&1, (i&1) ? gpu.check : pixels, size)) break;
+      if (!memcmp(pixels, gpu.check, size)) { ok=true; break; }
+      if (stamp) fprintf(stderr, "trace: retrying inconsistent shutter transfer\n");
+    }
+  }
+  if (loan.queue) wgpuQueueRelease(loan.queue);
+  if (pixels != out) {
+    if (ok)
+      for (unsigned y = 0; y < frame.h; ++y)
+        memcpy(out + y * row, pixels + y * pitch, row);
+    free(pixels);
+  }
+  pt_elapsed(&stamp,"readback");
+  return ok ? 1 : fail(loan.error[0] ? loan.error : "cannot confirm a consistent shutter readback");
+}
+
 uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t n, uint32_t w,
                                        uint32_t h) {
   if (!out || !w || !h || (uint64_t)w * h > n / 4u)
     return fail("GPU canvas output BGRA slice too small");
-  bool ok = frame.finished && frame.w == w && frame.h == h &&
-            (frame.high
+  if (!frame.finished || frame.w != w || frame.h != h) return 0;
+  if (frame.film.traced && frame.film.scene.optix) return read_shutter(out);
+  bool ok = (frame.high
                  ? ui_gpu_read_pixels(high, out, n)
                  : blood_linux_read_pixels(frame.host, out, n)) == 4ull * w * h;
   return ok && (!frame.grade ||

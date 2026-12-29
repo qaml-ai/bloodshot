@@ -3,10 +3,15 @@
 // camera projection: Q28 addition with saturation commutes, float splats do not.
 #include "air.h"
 #include "mat_ext.h"
+#include "spheres.h"
 #include <stdatomic.h>
 
 typedef _Atomic uint64_t Bin;
 typedef _Atomic uint32_t Count;
+typedef struct {
+  V center,scene_mid,scene_half;
+  float radius,pad;
+} Sun;
 typedef struct {
   Exposure *e;
   Bin *bins;
@@ -16,7 +21,53 @@ typedef struct {
   V4 *scratch;
   unsigned source,axis;
   bool dispersive;
+  Sun sun;
+  float diameter;
 } Focus;
+
+// Aim parallel rays through the dielectric bounds. Opaque casters outside
+// this disk's bounding sphere still matter when choosing the launch plane.
+static bool sun_bounds(const World *w,Sun *sun) {
+  Box scene=empty_box(),glass=empty_box();
+  for (unsigned i=0;i<w->count+w->sphere_clouds;i++) {
+    const Object *o=w->objects+i;
+    const Material *m=&o->m;
+    if (!(o->mask&Shadow)) continue;
+    Box box=empty_box();
+    if (pt_is_sphere_hit(w,i)) {
+      const PtSpheres *sp=w->spheres;
+      PtSphereCloud cloud=sp->clouds[i-w->count];
+      for (unsigned j=cloud.first;j<cloud.first+cloud.count;j++) {
+        V4 p=sp->pos_r[j];
+        if (!(p.w>0)) continue;
+        V half=sp->has_ext ? .5f*vabs(sp->ext0[j].xyz)+p.w*hi(1.f,sp->ext0[j].w) : rgb(p.w);
+        box=include(include(box,p.xyz-half),p.xyz+half);
+      }
+      if (box.min.x>box.max.x) continue;
+    } else {
+      const Mesh *mesh=o->canopy ? o->canopy : &w->bank->meshes[o->mesh];
+      Box local=mesh->bounds;
+      V mid=.5f*(local.max+local.min),half=.5f*(local.max-local.min);
+      unsigned keys=!o->moves ? 1u : o->m.close_origin.w==BS_MOTION_SRT ? BS_MOTION_SRT_KEYS : 2u;
+      for (unsigned k=0;k<keys;k++) {
+        Pose p=keys==1 ? o->open : keys==2 ? (k ? o->close : o->open)
+               : srt_pose_key(o->open,o->close,(float)k/(keys-1));
+        V c=point(p,mid),h=half.x*vabs(p.b.x)+half.y*vabs(p.b.y)+half.z*vabs(p.b.z);
+        box=include(include(box,c-h),c+h);
+      }
+    }
+    scene=include(include(scene,box.min),box.max);
+    if (m->finish.w==BS_DRAW_INSTANCE && m->medium.w>1 && m->lamp.w>0)
+      glass=include(include(glass,box.min),box.max);
+  }
+  if (glass.min.x>glass.max.x) return false;
+  sun->center=.5f*(glass.min+glass.max);
+  sun->radius=.5f*norm(glass.max-glass.min);
+  sun->scene_mid=.5f*(scene.min+scene.max);
+  sun->scene_half=.5f*(scene.max-scene.min);
+  sun->pad=hi(.05f,.02f*norm(sun->scene_half));
+  return sun->radius>0.f && isfinite(sun->radius) && isfinite(sun->pad);
+}
 // A shared offset in four 80 nm strata. Keep the emitter position, shutter,
 // and visibility draws common so coincident rays add back to the input colour
 // even in a pixel reached by a single packet.
@@ -84,19 +135,40 @@ static void connect(Focus *f,Hit h,const Surface *s,V incident,float time,unsign
   Exposure *e=f->e;
   const World *w=e->world;
   const float *c=w->c;
-  Lens lens=pt_lens(c,time);
+  Lens lens=pt_lens(w,time);
   V eye=lens.eye;
-  if (lens.radius) eye=pt_primary(lens,c,0,0,e->width,e->height,(Net){key+411,0,true}).o;
+  V2 aperture={0};
+  if (lens.radius) {
+    // The sensor location is unknown until projection. Sample the full
+    // pupil here, then test the second stop at the resulting pixel.
+    aperture=pt_aperture(c,(Net){key+411,0,true});
+    eye+=(lens.right*(aperture.x*w->pupil.y)+lens.up*aperture.y)*lens.radius;
+  }
   V delta=s->p-eye,n=s->frame.z,view=-unit(delta);
   float z=dot(delta,lens.fwd),nv=dot(n,view),nl=dot(n,incident);
   if (z<=0 || nv<=0 || nl<=0) return;
   // Project through the sampled pupil to the focus plane, then back to
   // the virtual sensor. Camera-side visibility is at the *same* time.
-  V image=lens.radius ? delta+(eye-lens.eye)*(z/lens.focus) : delta;
+  V image=delta;
+  if (lens.radius) {
+    V offset=eye-lens.eye;
+    float scale=z/lens.focus;
+    if (w->pupil.z || w->pupil.w) {
+      V tilt=lens.right*w->pupil.z+lens.up*w->pupil.w;
+      float denom=lens.focus+dot(offset,tilt);
+      if (!denom) return;
+      scale=(z-dot(delta,tilt))/denom;
+    }
+    image+=offset*scale;
+  }
   float pitch=2*lens.slope*z/e->height;
-  float x=.5f*e->width+dot(image,lens.right)/pitch;
-  float y=.5f*e->height-dot(image,lens.up)/pitch;
+  float x=(.5f-lens.shift.x)*e->width+dot(image,lens.right)/pitch;
+  float y=(.5f-lens.shift.y)*e->height-dot(image,lens.up)/pitch;
   if (!(x>=0 && x<e->width && y>=0 && y<e->height)) return;
+  if (lens.radius && w->pupil.x) {
+    V2 q=aperture+barrel_stop(lens,w->pupil.x,x,y,e->width,e->height);
+    if (sq(q.x)+sq(q.y)>1) return;
+  }
   Hit seen=pt_hit(w,(Ray){eye,-view},time,Primary,0,FLT_MAX);
   if (seen.id!=h.id || fabsf(seen.t-norm(delta))>.0005f*seen.t) return;
   if (haze(c)) flux*=pt_air(c,eye,-view,seen.t,key+233);
@@ -131,7 +203,7 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
       flux*=exp3(-(inside->medium.xyz+ss)*h.t);
     }
     else if (haze(w->c)) flux*=pt_air(w->c,ray.o,ray.d,h.t,key+541*depth);
-    Surface s=pt_surface(w,h,ray,time,h.t*spread,basis(ray.d),false,false);
+    Surface s=pt_surface(w,h,ray,time,f->diameter+h.t*spread,basis(ray.d),false,false);
     uint8_t prio=w->nested_prio ? pt_obj_prio(o) : 0u;
     bool solid=w->nested_prio ? pt_obj_is_dielectric(o,prio) : m->medium.w>1;
     if (solid && w->nested_prio && m->media.w==0.f &&
@@ -209,19 +281,36 @@ static void photon(Focus *f,unsigned id) {
   const Material *lamp=&o->m;
   unsigned key=hash32(id+f->source*0x9e3779b9u+(unsigned)w->c[BS_CAM_SAMPLE_TICK]*0x805f6fabu);
   float time=uniform(key+3),count=w->c[BS_CAM_PHOTONS];
-  V p=point(o->open,v3(uniform(key)-.5f,uniform(key+1)-.5f,0)),axis=lamp->z.xyz;
   float a=(id+.5f)/count,b=(((id*0x9e3779b9u+f->source*0x21ac7315u)>>9)+.5f)*0x1p-23f;
-  float cosine=lamp->cone.y,solid=TAU*(1-cosine),r=sqrtf(1-sq(cosine))/cosine;
-  float x=lamp->cone.z>0 ? lo(r,lamp->cone.z) : r,y=lamp->cone.w>0 ? lo(r,lamp->cone.w) : r;
-  V d;
-  if (cosine>0 && 4*x*y<solid) {
-    d=unit(axis+unit(lamp->x.xyz)*((2*a-1)*x)+unit(lamp->y.xyz)*((2*b-1)*y));
-    solid=4*x*y*sq(dot(axis,d))*dot(axis,d);
-  } else d=sphere_cap(axis,cosine,a,b);
-  V flux=pt_emitted(w,o,p,d)*(o->area*dot(axis,d)*solid/count);
+  V flux,axis=lamp->z.xyz;
+  Ray ray;
+  float spread=0;
+  if (lamp->finish.w==BS_DRAW_DIRECTIONAL) {
+    const Sun *s=&f->sun;
+    float cosine=lamp->cone.x;
+    V d=cosine<1 ? sphere_cap(unit(axis),cosine,uniform(key),uniform(key+1)) : unit(axis);
+    V2 q=disk(b,a)*s->radius;
+    V target=s->center+mul(basis(d),v3(q.x,q.y,0));
+    // Project the scene box along the actual sampled solar direction.
+    float back=dot(s->center-s->scene_mid,d)+dot(s->scene_half,vabs(d));
+    ray=(Ray){target-d*(hi(s->radius,back)+s->radius+s->pad),d};
+    // Irradiance times disk area, corrected for uniform solid-angle picks.
+    // At zero angular radius this reduces to E * area / photon count.
+    flux=lamp->emit.xyz*((PI*s->radius*s->radius/count)*(2.f/(1.f+cosine)));
+  } else {
+    V p=point(o->open,v3(uniform(key)-.5f,uniform(key+1)-.5f,0));
+    float cosine=lamp->cone.y,solid=TAU*(1-cosine),r=sqrtf(1-sq(cosine))/cosine;
+    float x=lamp->cone.z>0 ? lo(r,lamp->cone.z) : r,y=lamp->cone.w>0 ? lo(r,lamp->cone.w) : r;
+    V d;
+    if (cosine>0 && 4*x*y<solid) {
+      d=unit(axis+unit(lamp->x.xyz)*((2*a-1)*x)+unit(lamp->y.xyz)*((2*b-1)*y));
+      solid=4*x*y*sq(dot(axis,d))*dot(axis,d);
+    } else d=sphere_cap(axis,cosine,a,b);
+    flux=pt_emitted(w,o,p,d)*(o->area*dot(axis,d)*solid/count);
+    ray=(Ray){offset(p,axis),d};
+    spread=sqrtf(solid/count);
+  }
   if (!(peak(flux)>0)) return;
-  Ray ray={offset(p,axis),d};
-  float spread=sqrtf(solid/count);
   // Replay the same emission only if it reached a dispersive interface.
   // A miss, absorption, or TIR on the first lane must not drop its siblings.
   PhotonSpectrum spectrum={0};
@@ -239,7 +328,7 @@ static void launch(void *ptr,unsigned group) {
 static void guide(void *ptr,unsigned y) {
   Focus *f=ptr;
   Exposure *e=f->e;
-  Lens l=pt_lens(e->world->c,.5f);
+  Lens l=pt_lens(e->world,.5f);
   for (unsigned x=0;x<e->width;x++) {
     Ray r={l.eye,unit(axis_ray(l,x+.5f,y+.5f,e->width,e->height))};
     Hit h=pt_hit(e->world,r,.5f,Primary,0,FLT_MAX);
@@ -322,6 +411,8 @@ static void chroma(void *ptr,unsigned y) {
 const char *pt_photons(Exposure *e) {
   const World *w=e->world;
   if (!w->c[BS_CAM_PHOTONS] || !w->glass) return NULL;
+  const char *berr=pt_ensure_bvh((World *)w);
+  if (berr) return berr;
   bool dispersive=false;
   if (w->dispersion) {
     for (unsigned j=0;j<w->count;j++) {
@@ -335,10 +426,17 @@ const char *pt_photons(Exposure *e) {
   Focus f={.e=e,.dispersive=dispersive};
   size_t n=(size_t)e->width*e->height;
   const char *err=NULL;
+  bool checked_sun=false,have_sun=false;
   for (unsigned j=0;j<w->light_count;j++) {
     f.source=w->lights[j];
     const Material *m=&w->objects[f.source].m;
-    if (m->finish.w!=5 || !m->lamp.z) continue;
+    if (m->lamp.z<=0) continue;
+    if (m->finish.w==BS_DRAW_DIRECTIONAL) {
+      if (!checked_sun) { checked_sun=true; have_sun=sun_bounds(w,&f.sun); }
+      if (!have_sun) continue;
+      f.diameter=2.f*f.sun.radius/sqrtf(w->c[BS_CAM_PHOTONS]);
+    } else if (m->finish.w==BS_DRAW_SPOT) f.diameter=0.f;
+    else continue;
     if (!f.bins) {
       f.bins=calloc(n,3*sizeof(Bin));
       f.geo=malloc(n*sizeof(V4));

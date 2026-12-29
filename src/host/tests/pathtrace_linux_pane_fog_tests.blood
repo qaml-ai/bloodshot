@@ -1,0 +1,40 @@
+/// An escaping ray through a lossless pane still sees sky fog along the
+/// complete apparent ray, including the distance in front of the window.
+namespace bloodshot
+
+priv fn linux_pane_sky(y: f32, ior: f32, fog: Fog) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let center = v3(0.0, y, -5.0)
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 0.0), target: center, focus_distance: 5.0, fov_y_deg: 0.2 },
+        Trace3D { sample_key: .Some(73u64), spp: 8u32, bounces: 1u32, firefly_limit: 0.0, fog })
+    s.pane(panel, Pane3D { center, u: v3(4.0, 0.0, 0.0), v: v3(0.0, 4.0, 0.0), thickness: 0.002, ior })
+    let frame = trace_size(g, s, 8u32, 8u32)?
+    atmosphere_mean_rgb(frame.view_of()).x
+}
+
+test "bloodshot.gpu: Linux sky fog follows reflected and transmitted pane rays" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if (std.sys.Env.var("BLOODSHOT_OPTIX_ROLE") ?? "") == "pane_fog" {
+            // Both sides see the same dark sky through a unit optical depth.
+            let fog = Fog { density: 0.05, color: v3(1.0, 1.0, 1.0), sky_distance_m: 20.0 }
+            let horizontal = linux_pane_sky(0.0, 1.5, fog)?
+            assert (horizontal - (1.0 - std.f32.exp(-1.0))).abs() < 0.002
+            // At near-unit IOR, a raised pane must not shift the altitude
+            // at which the fog integral begins.
+            let rising = Fog { height_falloff: 0.5, ..fog }
+            let black = v3(0.0, 0.0, 0.0)
+            let clear = atmosphere_fog_frame(v3(0.0, 3.0, -5.0), 0.2, 0.0, black, black, rising, 8u32)?
+            let through = linux_pane_sky(3.0, 1.001, rising)?
+            assert (through - atmosphere_mean_rgb(clear.view_of()).x).abs() < 0.002
+            return
+        }
+        let _ = optix_spawn("pane_fog", "cpu", "/nonexistent-bloodshot-optix.so")?
+        if std.sys.Env.var("BLOODSHOT_OPTIX_LIB") is .Some(library) {
+            let log = optix_spawn("pane_fog", "optix", library)?
+            assert log.contains("rays, host shading") && !log.contains("trace: CPU")
+        }
+    }
+}

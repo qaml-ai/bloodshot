@@ -393,7 +393,9 @@ priv fn check_scene3d_materials(scene: Scene3D, frame: u64) fails { Error } {
     let n = scene.params.len()
     if n < CAM_WORDS || (n - CAM_WORDS) % INST_WORDS != 0 { return }
     let count = (n - CAM_WORDS) / INST_WORDS
-    let kind_min = if std.os.target_os() == 1u8 { DRAW_KIND_LENS } else { DRAW_KIND_FOG }
+    let os = std.os.target_os()
+    let kind_min = if os == 0u8 || os == 1u8 { DRAW_KIND_LENS } else { DRAW_KIND_FOG }
+    let lens = false
     let streams = 0u64
     let cold = 0u64
     let exhausts = 0u64
@@ -410,6 +412,18 @@ priv fn check_scene3d_materials(scene: Scene3D, frame: u64) fails { Error } {
         let kind = scene.params[base + INST_KIND]
         if !scene3d_integer(kind, kind_min, DRAW_KIND_POINT_LIGHT) {
             fail scene3d_mat_err(frame, k, "kind=$kind out of integer [$kind_min, $DRAW_KIND_POINT_LIGHT]")
+        }
+        if kind == DRAW_KIND_LENS {
+            let ctl = base + INST_CTL
+            if lens || !scene3d_in_range(scene.params[ctl], 0.0, 1.5)
+                || !scene3d_in_range(scene.params[ctl + 1], 1.0, 4.0)
+                || !scene3d_in_range(scene.params[ctl + 2], -1.4, 1.4)
+                || !scene3d_in_range(scene.params[ctl + 3], -1.4, 1.4)
+                || !scene3d_in_range(scene.params[ctl + 4], -1.0, 1.0)
+                || !scene3d_in_range(scene.params[ctl + 5], -1.0, 1.0) {
+                fail scene3d_mat_err(frame, k, "invalid Scene3D lens settings")
+            }
+            lens = true
         }
         let binding = scene3d_alpha_binding(scene.params[base + INST_NORMAL_Y_SIGN])
         if !scene3d_integer(binding, 0.0, MAT_ALPHA_BINDING_MAX) {

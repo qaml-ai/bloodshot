@@ -94,11 +94,12 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
   float clum=lum(center.xyz),cw=hi(0,center.w);
   float gclum=dual ? lum(gcenter.xyz) : 0,gcw=dual ? hi(0,gcenter.w) : 0;
   float cscale=edge ? 1 : hi(.01f,lum(g.tint));
+  float cscale2=cscale*cscale;
   bool gloss_cap=no_hist && g.rough<0;
   float cap_reach=gloss_cap ? .08f+2*clum+sqrtf(cw) : 0;
   float gcap_reach=dual && gloss_cap ? .08f+2*gclum+sqrtf(gcw) : 0;
   float ring_v0=ring ? sq(.16f+.18f*clum) : 0;
-  float phi_n2=sq(c[BS_CAM_PHI_N]),phi_z_step=c[BS_CAM_PHI_Z]*step;
+  float inv_phi_n2=1.f/sq(c[BS_CAM_PHI_N]),phi_z_step=c[BS_CAM_PHI_Z]*step;
   bool lobe_ok=!edge && !(e->control&Wide) && g.rough>=0 && g.rough<.5f;
   float slope=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(c[BS_CAM_TAN_HALF_FOV]+c[BS_CAM_CLOSE_TAN_HALF_FOV]) : c[BS_CAM_TAN_HALF_FOV];
   float d2_unit=lobe_ok ? sq(step*2*slope*g.z/height) : 0;
@@ -154,7 +155,7 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
         }
         V dn=g.normal-h.normal,da=g.tint-h.tint;
         float dz=fabsf(g.z-h.z)/hi(.0001f,phi_z_step*lo(g.z,h.z));
-        k*=exp2f(-dot(dn,dn)/phi_n2-dz-5*dot(da,da)-3*fabsf(g.rough-h.rough));
+        k*=exp2f(-dot(dn,dn)*inv_phi_n2-dz-5*dot(da,da)-3*fabsf(g.rough-h.rough));
         value/=vmax(h.tint,rgb(1.e-4f));
       }
       if (finite3(tap.xyz) && isfinite(tap.w)) {
@@ -171,14 +172,14 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
         } else {
           float noise=sqrtf(hi(0,tap.w)+cw);
           V dv=value-ref;
-          float contrast=sqrtf(dot(dv,dv)*(1.f/3.f))*cscale;
+          float contrast2=dot(dv,dv)*(1.f/3.f)*cscale2;
           float guide=hi(0,.5f*(clum+lum(tap.xyz)));
           float reach=.012f+.08f*guide+2.35f*noise;
           if (edge) reach+=.18f;
           // A hot, noisy neighbour must not open its own gate into the
           // dark side of a caustic. Bound it from the centre alone.
           else if (!dual && gloss_cap) reach=lo(reach,cap_reach);
-          kd*=1/(1+sq(contrast/reach));
+          kd*=1.f/(1.f+contrast2/(reach*reach));
         }
         // Weight solely by the geometric/spatial kernel and symmetric range stop.
         // Dividing taps by unfiltered 1 / (1 + k * sqrt(tap.w)) correlates with
@@ -196,11 +197,11 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
         if (finite3(gtap.xyz) && isfinite(gtap.w)) {
           float gnoise=sqrtf(hi(0,gtap.w)+gcw);
           V gdv=gtap.xyz-gcenter.xyz;
-          float gcontrast=sqrtf(dot(gdv,gdv)*(1.f/3.f));
+          float gcontrast2=dot(gdv,gdv)*(1.f/3.f);
           float gguide=hi(0,.5f*(gclum+lum(gtap.xyz)));
           float greach=.012f+.08f*gguide+2.35f*gnoise;
           if (gloss_cap) greach=lo(greach,gcap_reach);
-          float kg=(k*lobe_w)/(1+sq(gcontrast/greach));
+          float kg=(k*lobe_w)/(1.f+gcontrast2/(greach*greach));
           if (kg>0) {
             if (p==q) gself=kg;
             gsum+=gtap.xyz*kg;
@@ -218,6 +219,104 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
     else { f->to[p]=dout; f->gto[p]=gout; }
   } else f->to[p]=dout;
 }
+// Four adjacent pixels share the same 7-row footprint, never a sum.
+// Keep patch, kernel and RGB reduction order identical to smooth_pixel.
+// Pad the three-pixel border on the right to allow full-width loads.
+enum { Band=32, Pitch=Band+8 };
+typedef struct { float r[Pitch],g[Pitch],b[Pitch],w[Pitch],l2[Pitch]; } BandRow;
+typedef struct { V4 r,g,b,w,mass; } Accum;
+static inline V4 load4(const float *p) {
+  V4 a;
+  memcpy(&a,p,sizeof a);
+  return a;
+}
+static inline V4 sq4(V4 a) { return a*a; }
+static inline V4 positive(V4 a) { return a<0.f ? (V4)0 : a; }
+static inline V4 dist4(const BandRow *a,const BandRow *b,unsigned x,unsigned u) {
+  V4 dr=sq4(load4(a->r+x)-load4(b->r+u));
+  V4 dg=sq4(load4(a->g+x)-load4(b->g+u));
+  V4 db=sq4(load4(a->b+x)-load4(b->b+u));
+  return dr+dg+db;
+}
+static bool smooth_ring(Filter *f,unsigned y,unsigned x,const float *scale) {
+  const Exposure *e=f->e;
+  const float *c=e->world->c;
+  const float budget=c[BS_CAM_OPAQUE_SPP] && c[BS_CAM_OPAQUE_SPP]<c[BS_CAM_SPP] ? c[BS_CAM_OPAQUE_SPP] : c[BS_CAM_SPP];
+  const unsigned base=y*e->width+x;
+  BandRow row[7];
+  float v0[Band];
+  for (unsigned j=0;j<7;j++) {
+    unsigned q=(y-3+j)*e->width+x-3;
+    BandRow *r=&row[j];
+    for (unsigned i=0;i<Pitch;i++) {
+      V4 t=exposed_at(f,q+i);
+      if (!finite3(t.xyz) || !isfinite(t.w)) return false;
+      r->r[i]=t.x; r->g[i]=t.y; r->b[i]=t.z; r->w[i]=t.w;
+      r->l2[i]=dot(t.xyz,t.xyz);
+      if (j==3 && i>=3 && i<Band+3) v0[i-3]=sq(.16f+.18f*lum(t.xyz));
+    }
+  }
+  static const float kw[5]={1,4,6,4,1};
+  Accum sums[Band/4]={0};
+  for (int j=-2;j<=2;j++) for (int i=-2;i<=2;i++) {
+    const float spatial=kw[i+2]*kw[j+2];
+    // Adjacent patch comparisons reuse each of these pixel pairs up to
+    // three times. Stage them once for this kernel displacement.
+    float differences[3][Band+4],lights[3][Band+4];
+    if (i || j) {
+      for (int h=0;h<3;h++) {
+        const BandRow *p=row+2+h,*q=p+j;
+        for (unsigned l=0;l<Band+4;l+=4) {
+          unsigned v=l+2,w=v+i;
+          V4 d=dist4(p,q,v,w);
+          V4 delta=positive(d-3.f*(load4(p->w+v)+load4(q->w+w)));
+          V4 light=load4(p->l2+v)+load4(q->l2+w);
+          memcpy(differences[h]+l,&delta,sizeof delta);
+          memcpy(lights[h]+l,&light,sizeof light);
+        }
+      }
+    }
+    for (unsigned k=0;k<Band;k+=4) {
+      Accum *acc=&sums[k/4];
+      unsigned t=k+3,u=t+i;
+      const BandRow *a=row+3,*b=a+j;
+      V4 weight=(V4)spatial;
+      if (i || j) {
+        V4 delta=0,light=0;
+        for (int dy=-1;dy<=1;dy++) for (int dx=-1;dx<=1;dx++) {
+          if (!dx && !dy) continue;
+          delta+=load4(differences[1+dy]+k+1+dx);
+          light+=load4(lights[1+dy]+k+1+dx);
+        }
+        V4 v=load4(v0+k)+9.f*positive(load4(a->w+t)+load4(b->w+u));
+        V4 excess=positive(dist4(a,b,t,u)/(3.f*v)-1.f);
+        // Keep the multiplication's rounding point from patch_win.
+        V4 scaled=.14f*light;
+        V4 patch=1.f/(1.f+sq4(delta/(24.f*sq(.14f)+scaled)));
+        weight*=patch/(1.f+sq4(excess));
+      }
+      acc->r+=load4(b->r+u)*weight;
+      acc->g+=load4(b->g+u)*weight;
+      acc->b+=load4(b->b+u)*weight;
+      acc->mass+=weight;
+      acc->w+=load4(b->w+u)*weight*weight;
+    }
+  }
+  // Unordered weights are skipped by the scalar path. Retry that path
+  // for a pathological patch before writing any of this band.
+  for (unsigned i=0;i<Band/4;i++) {
+    V4 m=sums[i].mass;
+    if (!finite3(m.xyz) || !isfinite(m.w)) return false;
+  }
+  for (unsigned i=0;i<Band;i++) {
+    Accum s=sums[i/4];
+    unsigned k=i&3;
+    float cov=sat(c[BS_CAM_IN_COVERAGE_FILTER])*scale[i];
+    f->to[base+i]=finish_lobe(exposed_at(f,base+i),v3(s.r[k],s.g[k],s.b[k]),rgb(1),
+                              s.mass[k],s.w[k],36.f,true,true,cov,0,budget);
+  }
+  return true;
+}
 static void smooth_row(void *ptr,unsigned row_idx) {
   Filter *f=ptr;
   unsigned y=f->e->roi_y+row_idx,width=f->e->width;
@@ -230,6 +329,18 @@ static void smooth_row(void *ptr,unsigned row_idx) {
   float inv_focus=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(1/c[BS_CAM_FOCUS]+1/c[BS_CAM_CLOSE_FOCUS]) : 1/c[BS_CAM_FOCUS];
   unsigned x0=f->e->roi_x,x1=x0+f->e->roi_w;
   for (unsigned x=x0;x<x1;x++) {
+    if (last_cov && x>=3 && x+Band<=x1 && x+Band+4<width && y>=3 && y+3<f->e->height) {
+      float scales[Band];
+      unsigned k=0;
+      for (;k<Band;k++) {
+        if (g[x+k].id==UINT32_MAX-1) scales[k]=1.f;
+        else if (pupil>0 && g[x+k].id!=UINT32_MAX) {
+          scales[k]=smooth(.45f,2.4f,pupil*fabsf(1/hi(.0001f,g[x+k].z)-inv_focus));
+          if (!(scales[k]>0)) break;
+        } else break;
+      }
+      if (k==Band && smooth_ring(f,y,x,scales)) { x+=Band-1; continue; }
+    }
     if (g[x].id==UINT32_MAX-1) { smooth_pixel(f,y,x,true,1.f); continue; }
     if (pupil>0 && g[x].id!=UINT32_MAX) {
       float blur=smooth(.45f,2.4f,pupil*fabsf(1/hi(.0001f,g[x].z)-inv_focus));

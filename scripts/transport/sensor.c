@@ -44,7 +44,7 @@ static const char *labels(unsigned width,unsigned height,uint32_t *out,bool glaz
   World w;
   const char *err=pt_world(&w,&s,c);
   if (!err) {
-    Lens l=pt_lens(c,.5f);
+    Lens l=pt_lens(&w,.5f);
     for (unsigned y=0;y<height;y++) for (unsigned x=0;x<width;x++) {
       Ray r={l.eye,unit(axis_ray(l,x+.5f,y+.5f,width,height))};
       Hit h=pt_hit(&w,r,.5f,Primary,0,FLT_MAX);

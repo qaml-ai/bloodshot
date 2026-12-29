@@ -13,6 +13,13 @@ all pinned read-only from the upstream Blood toolchain snapshot, plus an Objecti
   headless draw. It borrows the wgpu encoder and sRGB target, draws geometry, and accumulates
   layers and the shutter in linear RGB (some filters round-trip through the CPU between UI
   submission and layer composition). Only the final sample is read back for the FFmpeg pipe. The
+  `Scene3D` plate can also use [NVIDIA OptiX](docs/optix.md). After shared host validation,
+  `pt_gpu` in `src/linux/trace/gpu/dispatch.c` selects the optional module, wgpu or CPU.
+  `src/linux/trace/optix/backend.c` passes a per-exposure packet to the separately linked
+  CUDA driver module. Raygen can evaluate complete pixels or intersect batches of rays
+  for the shared Linux integrator (`optix/queue.h`). Both produce linear radiance,
+  moments, guides and optional EXRs before the spatial filter and compositor.
+  Verification never opens the module. The
   separate linear project path decodes Rec.709 frames with libavcodec and composites associated
   EXR plates without crossing BGRA8. See [Linux support](docs/setup.md#linux-headless).
 - **Windows (`src/win/`):** mirrors the Linux host. `src/win/canvas.c` shares the CPU reference

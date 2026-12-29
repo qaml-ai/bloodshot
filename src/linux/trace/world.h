@@ -58,6 +58,7 @@ typedef struct {
 typedef struct { uint32_t start,count,index,length; } Span;
 typedef struct {
   Span span;
+  Box bounds;
   Tree tree;
   float *posed;
   bool flat;
@@ -69,7 +70,7 @@ typedef struct {
   uint32_t packed_nv; // float words including the active groom poses
   Mesh *meshes;
   bool deform,grooms;
-  uint64_t version,prefix;
+  uint64_t id,version,prefix;
 } Bank;
 typedef struct Facet Facet;
 typedef struct {
@@ -120,14 +121,19 @@ typedef struct {
   // Emitter ids grow from the start of lights, mist ids from the end.
   uint32_t count,*lights,light_count,mists;
   float contact_range,contact_loss;
+  // World-scaled local coordinates keep the feather distance in metres.
+  struct { Axes inverse; V center,extent; float feather; } exclusions[BS_EXCLUDE_BOX_MAX];
+  unsigned exclusion_count;
   V4 fog0,fog1,fog3,fog4,air0,air1;
   float fog_sun_inscatter,fog_anisotropy;
   Tree tree;
+  Box *boxes;
   bool panes,glass,dispersion,stellar,softboxes,nested_prio,med_analytic,med_tlas_nulls,alpha,holdout,reveal;
   unsigned pilots;
   const Object *orbit;
   const Material *pilot;
   struct Fire *fire;
+  struct CryoSet *cryo;
   const Dome *dome;
   const struct PtSpheres *spheres;
   uint32_t sphere_clouds;
@@ -135,7 +141,11 @@ typedef struct {
   struct PtNullVol *null_vols;
   uint32_t null_vol_count;
   void *light_tree;
+  // Set only while running shared shading with a hardware ray queue.
+  Hit (*intersect)(Ray,float,uint32_t,float,float,uint32_t *);
   float env_p,map_pitch;
+  V4 pupil; // barrel clip, inverse squeeze and focal plane slopes (right, up)
+  V2 shift; // sensor offset in raster units divided by image size
 } World;
 static inline bool pt_is_sphere_hit(const World *w,uint32_t id) {
   return w->spheres && id!=UINT32_MAX && id>=w->count;
@@ -159,7 +169,7 @@ typedef struct {
   float *packet;
   uint32_t stride;
   unsigned control;
-  bool stellar;
+  bool stellar,optix;
   struct TraceBuffers *device;
   struct History *history;
   struct Fire *fire;
@@ -181,7 +191,9 @@ const char *pt_grow_guides(Bank *bank,const float *packet,unsigned words);
 void pt_packs(World *world);
 void pt_free_tree(Tree *tree);
 bool pt_build(Tree *tree,const Box *boxes,uint32_t count);
+void pt_mesh_bounds(Mesh *mesh,const float *v,const uint32_t *indices);
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices);
+const char *pt_ensure_bvh(World *world);
 void pt_set_coverage_key(uint32_t key);
 Hit pt_hit(const World *w, Ray r,float time,uint32_t mask,float start,float end);
 const char *pt_chart(const float *c,uint64_t nc,float *out,uint64_t n);

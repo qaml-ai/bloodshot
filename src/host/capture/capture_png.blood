@@ -29,7 +29,7 @@ priv fn publish_staged_png(saved: bool, tmp_path: str, out_path: str, label: str
 priv fn write_bgra_png(spec: CanvasSpec, bgra: [u8], out_path: str) needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
     let w = spec.width_px.to_u64()
     let h = spec.height_px.to_u64()
-    if std.os.target_os() == 1u8 {
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
         let tmp = staged_png_path(out_path, "PNG")?
         let rc = Host.image_write_png(tmp, bgra, w, h, 1u32)
         if rc == 1u64 {
@@ -81,7 +81,7 @@ priv fn write_rgba_png(
     theme: ui.tokens.Theme,
     out_path: str,
 ) needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
-    if std.os.target_os() == 1u8 {
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
         let tmp = staged_png_path(out_path, "PNG")?
         let rc = Host.image_write_png(tmp, rgba, w, h, 0u32)
         if rc == 1u64 {
@@ -372,6 +372,76 @@ test "bloodshot.capture: direct PNG export matches headless window for opaque, d
         assert std.bytes.eq(std.sys.Fs.read(fast)?.view_of(), std.sys.Fs.read(refp)?.view_of())
 
         // 5. Invalid inputs return 0 cleanly.
+        assert Host.image_write_png(fast, rgba.view_of(), w, h + 1, 0u32) == 0u64
+        assert Host.image_write_png("", rgba.view_of(), w, h, 0u32) == 0u64
+    }
+}
+
+test "bloodshot.capture: Linux direct libpng export matches decoded pixels and falls back on translucency" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        std.sys.Fs.make_dir_all("target")?
+        let fast = "target/png-direct-linux-fast.png"
+        let fast2 = "target/png-direct-linux-fast2.png"
+        let refp = "target/png-direct-linux-ref.png"
+        defer {
+            std.sys.Fs.remove(fast) ?? ()
+            std.sys.Fs.remove(fast2) ?? ()
+            std.sys.Fs.remove(refp) ?? ()
+        }
+        let w = 16u64
+        let h = 16u64
+        let rgba: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+        let bgra: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+        for i in 0..(w * h) {
+            let o = i * 4
+            let r = ((i * 29 + 7) % 256).to_u8()
+            let g = ((i * 53 + 19) % 256).to_u8()
+            let b = ((i * 97 + 3) % 256).to_u8()
+            let a = if i == 0 || i == 5 { 0u8 } else { 255u8 }
+            let rr = if i == 0 { 0u8 } else { r }
+            let gg = if i == 0 { 0u8 } else { g }
+            let bb = if i == 0 { 0u8 } else { b }
+            rgba[o] = rr; rgba[o + 1] = gg; rgba[o + 2] = bb; rgba[o + 3] = a
+            bgra[o] = bb; bgra[o + 1] = gg; bgra[o + 2] = rr; bgra[o + 3] = a
+        }
+        // 1. Direct RGBA write is deterministic and decodes identically to headless window.
+        assert Host.image_write_png(fast, rgba.view_of(), w, h, 0u32) == 1u64
+        assert Host.image_write_png(fast2, rgba.view_of(), w, h, 0u32) == 1u64
+        let fb = std.sys.Fs.read(fast)?
+        let fb2 = std.sys.Fs.read(fast2)?
+        assert std.bytes.eq(fb.view_of(), fb2.view_of())
+        // IHDR color_type at byte 25 must be 6 (RGBA8).
+        assert fb.len() > 26 && fb.view_of()[25] == 6u8
+        write_rgba_png_window(rgba.view_of(), w, h, ui.tokens.Theme.Dark, refp)?
+        let dec_fast = decode_image_rgba(fast)?
+        let dec_ref = decode_image_rgba(refp)?
+        assert dec_fast.width == 16u32 && dec_fast.height == 16u32
+        assert std.bytes.eq(dec_fast.rgba.view_of(), dec_ref.rgba.view_of())
+        assert dec_fast.rgba[20] == 0u8 && dec_fast.rgba[21] == 0u8 && dec_fast.rgba[22] == 0u8 && dec_fast.rgba[23] == 0u8
+
+        // 2. BGRA fast path produces byte-identical PNG to RGBA direct path.
+        let spec = CanvasSpec { width_px: EvenPx(16u32), height_px: EvenPx(16u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+        write_bgra_png(spec, bgra.view_of(), fast2)?
+        assert std.bytes.eq(std.sys.Fs.read(fast2)?.view_of(), fb.view_of())
+
+        // 3. Clean zero-copy RGBA matches the same bytes.
+        rgba[20] = 0u8; rgba[21] = 0u8; rgba[22] = 0u8
+        write_rgba_png(rgba.view_of(), w, h, ui.tokens.Theme.Dark, fast2)?
+        assert std.bytes.eq(std.sys.Fs.read(fast2)?.view_of(), fb.view_of())
+
+        // 4. Translucent pixel returns 2 and falls back cleanly.
+        rgba[4 * 3 + 3] = 128u8
+        bgra[4 * 3 + 3] = 128u8
+        assert Host.image_write_png(fast, rgba.view_of(), w, h, 0u32) == 2u64
+        assert Host.image_write_png(fast, bgra.view_of(), w, h, 1u32) == 2u64
+
+        // 5. Odd dimensions decode identically, and invalid inputs return 0.
+        let odd: [u8; 24] = [10u8, 20u8, 30u8, 255u8, 0u8, 0u8, 0u8, 0u8, 200u8, 100u8, 50u8, 255u8,
+                             99u8, 88u8, 77u8, 0u8, 1u8, 2u8, 3u8, 255u8, 255u8, 254u8, 253u8, 255u8]
+        write_rgba_png(odd, 3u64, 2u64, ui.tokens.Theme.Dark, fast)?
+        write_rgba_png_window(odd, 3u64, 2u64, ui.tokens.Theme.Dark, refp)?
+        assert std.bytes.eq(decode_image_rgba(fast)?.rgba.view_of(), decode_image_rgba(refp)?.rgba.view_of())
         assert Host.image_write_png(fast, rgba.view_of(), w, h + 1, 0u32) == 0u64
         assert Host.image_write_png("", rgba.view_of(), w, h, 0u32) == 0u64
     }

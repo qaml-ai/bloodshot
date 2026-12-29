@@ -278,9 +278,9 @@ priv fn probe_render_text(sec: ProbeSection) -> str {
         o.push("  aov/oidn:    BLOODSHOT_AOV_DIR, BLOODSHOT_AOV, BLOODSHOT_DENOISE=oidn, BLOODSHOT_DENOISE_QUALITY, ")
         o.push("BLOODSHOT_TRACE_DETAIL, BLOODSHOT_TEMPORAL_MERGE, BLOODSHOT_DENOISE_AUX, BLOODSHOT_DENOISE_F32, BLOODSHOT_OIDN_LIB\n")
         o.push("  cache:       BLOODSHOT_NO_CACHE, BLOODSHOT_METAL_CACHE, BLOODSHOT_NO_BLAS_CACHE, BLOODSHOT_NO_TLAS_CACHE\n")
-        o.push("  diag/host:   BLOODSHOT_GPU_INFO, BLOODSHOT_GROOM_STATS, BLOODSHOT_PLATE_TRACE, BLOODSHOT_TRACE, ")
-        o.push("BLOODSHOT_WGPU_BACKEND, BLOODSHOT_HEADLESS, BLOODSHOT_AV_TIMEOUT_MS\n")
-        o.push("  (run `probe --json --section env` for all 34 variables with ranges and defaults)\n")
+        o.push("  diag/host:   BLOODSHOT_GPU_INFO, BLOODSHOT_TRACE_TIMING, BLOODSHOT_GROOM_STATS, BLOODSHOT_PLATE_TRACE, BLOODSHOT_TRACE, ")
+        o.push("BLOODSHOT_OPTIX_LIB, BLOODSHOT_WGPU_BACKEND, BLOODSHOT_HEADLESS, BLOODSHOT_AV_TIMEOUT_MS\n")
+        o.push("  (run `probe --json --section env` for all ${probe_env_items().len()} variables with ranges and defaults)\n")
     }
     o
 }
@@ -391,7 +391,9 @@ test "probe.cli: --json decodes cleanly for all sections and matches live engine
         assert text.contains("[limits]")
         assert text.contains("wgpu_shutter<=4096/axis")
         assert text.contains("BLOODSHOT_WGPU_BACKEND")
-        assert text.contains("all 34 variables")
+        assert text.contains("BLOODSHOT_OPTIX_LIB")
+        assert text.contains("BLOODSHOT_TRACE_TIMING")
+        assert text.contains("all 38 variables")
         assert run_probe_args(["--section", "bogus"]) == 2u8
     }
 }
