@@ -64,6 +64,13 @@ pub extern service Host {
     fn image_copy(handle: u64, mut out: [u8]) -> u64 = "bloodshot_image_copy_slice"
     fn image_close(handle: u64) = "bloodshot_image_close"
     fn image_write_png(path: [u8], pixels: [u8], width: u64, height: u64, is_bgra: u32) -> u64 = "bloodshot_image_write_png_slice"
+    fn image_write_png_async(
+        tmp_path: [u8], final_path: [u8], pixels: [u8], width: u64, height: u64, is_bgra: u32
+    ) -> u64 = "bloodshot_image_write_png_async"
+    fn image_flush_png() -> u64 = "bloodshot_image_flush_png"
+    fn image_interp_bgra(
+        a: [u8], b: [u8], mut out: [u8], width: u64, height: u64, cut_thresh: f32
+    ) -> u64 = "bloodshot_image_interp_bgra"
     fn linear_probe(path: [u8], mut meta: [u64]) -> u64 = "bloodshot_linear_probe"
     fn linear_open(width: u32, height: u32, num: u32, den: u32, alpha: u32) -> u64 = "bloodshot_linear_open"
     fn linear_optical_glow(

@@ -10,9 +10,11 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #import "err_shared.h"
+#include "../gpu/frame_interp.h"
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -119,6 +121,63 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_write_png_slice(
     }
     free(scratch);
     return ok ? 1uLL : 0uLL;
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_image_write_png_async(
+    const uint8_t *tmp_ptr, uint64_t tmp_len,
+    const uint8_t *final_ptr, uint64_t final_len,
+    const uint8_t *px_ptr, uint64_t px_len,
+    uint64_t width, uint64_t height,
+    uint32_t is_bgra
+) {
+    if (!final_ptr || final_len == 0u || final_len >= 4096u || memchr(final_ptr, 0, (size_t)final_len))
+        return 0uLL;
+    uint64_t rc = bloodshot_image_write_png_slice(tmp_ptr, tmp_len, px_ptr, px_len, width, height, is_bgra);
+    if (rc != 1uLL) return rc;
+    char tmp[4096], dst[4096];
+    memcpy(tmp, tmp_ptr, (size_t)tmp_len); tmp[tmp_len] = '\0';
+    memcpy(dst, final_ptr, (size_t)final_len); dst[final_len] = '\0';
+    if (rename(tmp, dst) != 0) {
+        remove(tmp);
+        return 0uLL;
+    }
+    return 1uLL;
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_image_flush_png(void) {
+    return 1uLL;
+}
+
+BLOODSHOT_EXPORT uint64_t bloodshot_image_interp_bgra(
+    const uint8_t *a, uint64_t a_len,
+    const uint8_t *b, uint64_t b_len,
+    uint8_t *out, uint64_t out_len,
+    uint64_t width, uint64_t height,
+    float cut_thresh
+) {
+    if (width == 0u && height == 0u) return bs_interp_query_env(out, out_len);
+    if (!a || !b || !out || !width || !height || width > 0x7FFFFFFFu || height > 0x7FFFFFFFu)
+        return 0uLL;
+    if (width > (uint64_t)(SIZE_MAX / 4u)) return 0uLL;
+    size_t bpr = (size_t)width * 4u;
+    if (height > (uint64_t)(SIZE_MAX / bpr)) return 0uLL;
+    uint64_t total = (uint64_t)bpr * height;
+    if (a_len < total || b_len < total || out_len < total || !isfinite(cut_thresh))
+        return 0uLL;
+    BsInterpPlan plan;
+    int st = bs_interp_setup(&plan, a, b, out, (uint32_t)width, (uint32_t)height, cut_thresh);
+    if (st != 1) return (uint64_t)st;
+    if (!plan.simple) {
+        for (uint32_t y = 0; y < plan.h4; ++y) bs_interp_down4_row(&plan, y);
+        bs_interp_build8(&plan);
+        if (bs_interp_is_cut(&plan, cut_thresh)) { bs_interp_free(&plan); return 2uLL; }
+        for (uint32_t y = 0; y < plan.g8h; ++y) bs_interp_coarse_row(&plan, y);
+        for (uint32_t y = 0; y < plan.g4h; ++y) bs_interp_fine_row(&plan, y);
+        bs_interp_median_flow(&plan);
+    }
+    for (uint32_t y = 0; y < plan.h; ++y) bs_interp_warp_row(&plan, y);
+    bs_interp_free(&plan);
+    return 1uLL;
 }
 
 #pragma GCC visibility pop

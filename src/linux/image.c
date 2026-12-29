@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "../mac/err_shared.h"
+#include "../gpu/frame_interp.h"
+#include "rows.h"
 #include <png.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -234,55 +237,40 @@ uint64_t bs_linux_error(const char *s) {
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
               "little-endian RGBA8/BGRA8 layout");
 
-// Direct libpng RGBA8 writer for frames whose alpha is strictly 0 or 255,
-// bypassing the per-still headless ui.Window + Vulkan upload/draw/readback.
-// Translucent frames (0 < a < 255) return 2 so capture_png.blood keeps the
-// legacy headless window path and preview_png_lut rounding.
-uint64_t bloodshot_image_write_png_slice(const uint8_t *path_ptr,
-                                         uint64_t path_len,
-                                         const uint8_t *px_ptr,
-                                         uint64_t px_len, uint64_t width,
-                                         uint64_t height, uint32_t is_bgra) {
-  if (!path_ptr || path_len == 0u || path_len >= 4096u ||
-      memchr(path_ptr, 0, (size_t)path_len))
-    return 0uLL;
-  if (!px_ptr || width == 0u || height == 0u || width > 0x7FFFFFFFu ||
-      height > 0x7FFFFFFFu || is_bgra > 1u)
-    return 0uLL;
-  if (width > (uint64_t)(SIZE_MAX / 4u))
-    return 0uLL;
-  const size_t w = (size_t)width, h = (size_t)height;
-  const size_t bpr = w * 4u;
-  if (height > (uint64_t)(SIZE_MAX / bpr))
-    return 0uLL;
-  const size_t total = bpr * h;
-  if (px_len < (uint64_t)total)
-    return 0uLL;
-
+static int scan_png_alpha(const uint8_t *px_ptr, size_t total,
+                          bool *any_zero_out, bool *dirty_zero_out) {
   bool dirty_zero = false, any_zero = false;
   for (size_t i = 0u; i < total; i += 4u) {
     uint32_t word;
     memcpy(&word, px_ptr + i, sizeof word);
     if (word < 0xff000000u) {
       if (word >= 0x01000000u)
-        return 2uLL;
+        return 2;
       any_zero = true;
       if (word != 0u)
         dirty_zero = true;
     }
   }
+  *any_zero_out = any_zero;
+  *dirty_zero_out = dirty_zero;
+  return 1;
+}
 
-  char path[4096];
-  memcpy(path, path_ptr, (size_t)path_len);
-  path[path_len] = '\0';
-
+static bool encode_png_file(const char *path, const uint8_t *px_ptr,
+                            size_t w, size_t h, uint32_t is_bgra,
+                            bool any_zero, bool dirty_zero,
+                            char *err_buf, size_t err_cap) {
+  const size_t bpr = w * 4u;
   uint8_t *row_buf = (is_bgra || dirty_zero) ? malloc(bpr) : NULL;
-  if ((is_bgra || dirty_zero) && !row_buf)
-    return bs_linux_error("out of memory encoding PNG");
+  if ((is_bgra || dirty_zero) && !row_buf) {
+    bs_err_set(err_buf, err_cap, "out of memory encoding PNG");
+    return false;
+  }
   FILE *fp = fopen(path, "wb");
   if (!fp) {
     free(row_buf);
-    return bs_linux_error("cannot create PNG file");
+    bs_err_set(err_buf, err_cap, "cannot create PNG file");
+    return false;
   }
   setvbuf(fp, NULL, _IOFBF, 65536u);
   png_structp png =
@@ -294,14 +282,16 @@ uint64_t bloodshot_image_write_png_slice(const uint8_t *path_ptr,
     fclose(fp);
     remove(path);
     free(row_buf);
-    return bs_linux_error("cannot initialize libpng writer");
+    bs_err_set(err_buf, err_cap, "cannot initialize libpng writer");
+    return false;
   }
   if (setjmp(png_jmpbuf(png))) {
     png_destroy_write_struct(&png, &info);
     fclose(fp);
     remove(path);
     free(row_buf);
-    return bs_linux_error("libpng write failed");
+    bs_err_set(err_buf, err_cap, "libpng write failed");
+    return false;
   }
   png_init_io(png, fp);
   png_set_IHDR(png, info, (png_uint_32)w, (png_uint_32)h, 8,
@@ -356,7 +346,293 @@ uint64_t bloodshot_image_write_png_slice(const uint8_t *path_ptr,
   free(row_buf);
   if (fclose(fp) != 0) {
     remove(path);
-    return bs_linux_error("failed closing PNG file");
+    bs_err_set(err_buf, err_cap, "failed closing PNG file");
+    return false;
   }
+  return true;
+}
+
+// Direct libpng RGBA8 writer for frames whose alpha is strictly 0 or 255,
+// bypassing the per-still headless ui.Window + Vulkan upload/draw/readback.
+// Translucent frames (0 < a < 255) return 2 so capture_png.blood keeps the
+// legacy headless window path and preview_png_lut rounding.
+uint64_t bloodshot_image_write_png_slice(const uint8_t *path_ptr,
+                                         uint64_t path_len,
+                                         const uint8_t *px_ptr,
+                                         uint64_t px_len, uint64_t width,
+                                         uint64_t height, uint32_t is_bgra) {
+  if (!path_ptr || path_len == 0u || path_len >= 4096u ||
+      memchr(path_ptr, 0, (size_t)path_len))
+    return 0uLL;
+  if (!px_ptr || width == 0u || height == 0u || width > 0x7FFFFFFFu ||
+      height > 0x7FFFFFFFu || is_bgra > 1u)
+    return 0uLL;
+  if (width > (uint64_t)(SIZE_MAX / 4u))
+    return 0uLL;
+  const size_t w = (size_t)width, h = (size_t)height;
+  const size_t bpr = w * 4u;
+  if (height > (uint64_t)(SIZE_MAX / bpr))
+    return 0uLL;
+  const size_t total = bpr * h;
+  if (px_len < (uint64_t)total)
+    return 0uLL;
+
+  bool any_zero = false, dirty_zero = false;
+  if (scan_png_alpha(px_ptr, total, &any_zero, &dirty_zero) == 2)
+    return 2uLL;
+
+  char path[4096];
+  memcpy(path, path_ptr, (size_t)path_len);
+  path[path_len] = '\0';
+  return encode_png_file(path, px_ptr, w, h, is_bgra, any_zero, dirty_zero,
+                         error, sizeof error)
+             ? 1uLL
+             : 0uLL;
+}
+
+// Bounded background libpng writer pool for multi-frame --stills bursts.
+// Overlaps single-threaded libpng deflate (~60 ms) with the next frame's GPU trace
+// while keeping byte-identical output, atomic rename, and bounded memory (3 slots).
+enum { PngWorkers = 2, PngSlots = 3 };
+typedef struct {
+  uint8_t *px;
+  size_t cap, w, h;
+  uint32_t is_bgra;
+  bool any_zero, dirty_zero;
+  uint8_t state; // 0 = free, 1 = queued, 2 = active
+  char tmp[4096], dst[4096];
+} PngSlot;
+
+static struct {
+  pthread_mutex_t mu;
+  pthread_cond_t work_cv, space_cv, done_cv;
+  pthread_t workers[PngWorkers];
+  PngSlot slots[PngSlots];
+  unsigned queued, active;
+  bool started, failed;
+  char err[BS_ERROR_CAP];
+} g_png_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .work_cv = PTHREAD_COND_INITIALIZER,
+    .space_cv = PTHREAD_COND_INITIALIZER,
+    .done_cv = PTHREAD_COND_INITIALIZER,
+};
+
+static void *png_worker_main(void *arg) {
+  (void)arg;
+  for (;;) {
+    pthread_mutex_lock(&g_png_pool.mu);
+    int pick = -1;
+    while (pick < 0) {
+      for (int i = 0; i < PngSlots; ++i) {
+        if (g_png_pool.slots[i].state == 1u) {
+          pick = i;
+          break;
+        }
+      }
+      if (pick < 0)
+        pthread_cond_wait(&g_png_pool.work_cv, &g_png_pool.mu);
+    }
+    PngSlot *s = &g_png_pool.slots[pick];
+    s->state = 2u;
+    --g_png_pool.queued;
+    ++g_png_pool.active;
+    pthread_mutex_unlock(&g_png_pool.mu);
+
+    char local_err[BS_ERROR_CAP] = {0};
+    bool ok = encode_png_file(s->tmp, s->px, s->w, s->h, s->is_bgra,
+                              s->any_zero, s->dirty_zero, local_err,
+                              sizeof local_err);
+    if (ok && rename(s->tmp, s->dst) != 0) {
+      remove(s->tmp);
+      bs_err_set(local_err, sizeof local_err, "failed renaming staged PNG");
+      ok = false;
+    }
+
+    pthread_mutex_lock(&g_png_pool.mu);
+    if (!ok && !g_png_pool.failed) {
+      g_png_pool.failed = true;
+      bs_err_set(g_png_pool.err, sizeof g_png_pool.err,
+                 local_err[0] ? local_err : "async PNG write failed");
+    }
+    s->state = 0u;
+    s->dst[0] = '\0';
+    --g_png_pool.active;
+    pthread_cond_signal(&g_png_pool.space_cv);
+    if (g_png_pool.queued == 0u && g_png_pool.active == 0u)
+      pthread_cond_broadcast(&g_png_pool.done_cv);
+    pthread_mutex_unlock(&g_png_pool.mu);
+  }
+  return NULL;
+}
+
+static bool png_pool_start_locked(void) {
+  if (g_png_pool.started) return true;
+  for (int i = 0; i < PngWorkers; ++i) {
+    if (pthread_create(&g_png_pool.workers[i], NULL, png_worker_main, NULL) != 0)
+      return false;
+    pthread_detach(g_png_pool.workers[i]);
+  }
+  g_png_pool.started = true;
+  return true;
+}
+
+uint64_t bloodshot_image_write_png_async(const uint8_t *tmp_ptr,
+                                         uint64_t tmp_len,
+                                         const uint8_t *dst_ptr,
+                                         uint64_t dst_len,
+                                         const uint8_t *px_ptr,
+                                         uint64_t px_len, uint64_t width,
+                                         uint64_t height, uint32_t is_bgra) {
+  if (!tmp_ptr || tmp_len == 0u || tmp_len >= 4096u ||
+      memchr(tmp_ptr, 0, (size_t)tmp_len))
+    return 0uLL;
+  if (!dst_ptr || dst_len == 0u || dst_len >= 4096u ||
+      memchr(dst_ptr, 0, (size_t)dst_len))
+    return 0uLL;
+  if (!px_ptr || width == 0u || height == 0u || width > 0x7FFFFFFFu ||
+      height > 0x7FFFFFFFu || is_bgra > 1u)
+    return 0uLL;
+  if (width > (uint64_t)(SIZE_MAX / 4u))
+    return 0uLL;
+  const size_t w = (size_t)width, h = (size_t)height;
+  const size_t bpr = w * 4u;
+  if (height > (uint64_t)(SIZE_MAX / bpr))
+    return 0uLL;
+  const size_t total = bpr * h;
+  if (px_len < (uint64_t)total)
+    return 0uLL;
+
+  bool any_zero = false, dirty_zero = false;
+  if (scan_png_alpha(px_ptr, total, &any_zero, &dirty_zero) == 2)
+    return 2uLL;
+
+  char tmp[4096], dst[4096];
+  memcpy(tmp, tmp_ptr, (size_t)tmp_len); tmp[tmp_len] = '\0';
+  memcpy(dst, dst_ptr, (size_t)dst_len); dst[dst_len] = '\0';
+
+  const char *sync_env = getenv("BLOODSHOT_SYNC_PNG");
+  if (sync_env && strcmp(sync_env, "1") == 0) {
+    if (!encode_png_file(tmp, px_ptr, w, h, is_bgra, any_zero, dirty_zero,
+                         error, sizeof error))
+      return 0uLL;
+    if (rename(tmp, dst) != 0) {
+      remove(tmp);
+      return bs_linux_error("failed renaming staged PNG");
+    }
+    return 1uLL;
+  }
+
+  pthread_mutex_lock(&g_png_pool.mu);
+  if (g_png_pool.failed) {
+    bs_err_set(error, sizeof error, g_png_pool.err);
+    pthread_mutex_unlock(&g_png_pool.mu);
+    return 0uLL;
+  }
+  if (!png_pool_start_locked()) {
+    pthread_mutex_unlock(&g_png_pool.mu);
+    if (!encode_png_file(tmp, px_ptr, w, h, is_bgra, any_zero, dirty_zero,
+                         error, sizeof error))
+      return 0uLL;
+    if (rename(tmp, dst) != 0) {
+      remove(tmp);
+      return bs_linux_error("failed renaming staged PNG");
+    }
+    return 1uLL;
+  }
+  // If an earlier queued/active write targets the same final path, drain first.
+  for (;;) {
+    bool clash = false;
+    int free_idx = -1;
+    for (int i = 0; i < PngSlots; ++i) {
+      if (g_png_pool.slots[i].state != 0u &&
+          strcmp(g_png_pool.slots[i].dst, dst) == 0)
+        clash = true;
+      else if (g_png_pool.slots[i].state == 0u && free_idx < 0)
+        free_idx = i;
+    }
+    if (g_png_pool.failed) {
+      bs_err_set(error, sizeof error, g_png_pool.err);
+      pthread_mutex_unlock(&g_png_pool.mu);
+      return 0uLL;
+    }
+    if (!clash && free_idx >= 0) {
+      PngSlot *s = &g_png_pool.slots[free_idx];
+      if (s->cap < total) {
+        uint8_t *nb = realloc(s->px, total);
+        if (!nb) {
+          pthread_mutex_unlock(&g_png_pool.mu);
+          return bs_linux_error("out of memory staging async PNG");
+        }
+        s->px = nb;
+        s->cap = total;
+      }
+      memcpy(s->px, px_ptr, total);
+      s->w = w;
+      s->h = h;
+      s->is_bgra = is_bgra;
+      s->any_zero = any_zero;
+      s->dirty_zero = dirty_zero;
+      memcpy(s->tmp, tmp, (size_t)tmp_len + 1u);
+      memcpy(s->dst, dst, (size_t)dst_len + 1u);
+      s->state = 1u;
+      ++g_png_pool.queued;
+      pthread_cond_signal(&g_png_pool.work_cv);
+      pthread_mutex_unlock(&g_png_pool.mu);
+      return 1uLL;
+    }
+    pthread_cond_wait(&g_png_pool.space_cv, &g_png_pool.mu);
+  }
+}
+
+uint64_t bloodshot_image_flush_png(void) {
+  pthread_mutex_lock(&g_png_pool.mu);
+  while (g_png_pool.queued > 0u || g_png_pool.active > 0u)
+    pthread_cond_wait(&g_png_pool.done_cv, &g_png_pool.mu);
+  bool failed = g_png_pool.failed;
+  if (failed) {
+    bs_err_set(error, sizeof error, g_png_pool.err);
+    g_png_pool.failed = false;
+    g_png_pool.err[0] = '\0';
+  }
+  pthread_mutex_unlock(&g_png_pool.mu);
+  return failed ? 0uLL : 1uLL;
+}
+
+static void interp_down4_cb(void *ctx, unsigned y) { bs_interp_down4_row(ctx, y); }
+static void interp_coarse_cb(void *ctx, unsigned y) { bs_interp_coarse_row(ctx, y); }
+static void interp_fine_cb(void *ctx, unsigned y) { bs_interp_fine_row(ctx, y); }
+static void interp_warp_cb(void *ctx, unsigned y) { bs_interp_warp_row(ctx, y); }
+
+uint64_t bloodshot_image_interp_bgra(const uint8_t *a, uint64_t a_len,
+                                     const uint8_t *b, uint64_t b_len,
+                                     uint8_t *out, uint64_t out_len,
+                                     uint64_t width, uint64_t height,
+                                     float cut_thresh) {
+  if (width == 0u && height == 0u) return bs_interp_query_env(out, out_len);
+  if (!a || !b || !out || !width || !height || width > 0x7FFFFFFFu || height > 0x7FFFFFFFu)
+    return 0uLL;
+  if (width > (uint64_t)(SIZE_MAX / 4u)) return 0uLL;
+  size_t bpr = (size_t)width * 4u;
+  if (height > (uint64_t)(SIZE_MAX / bpr)) return 0uLL;
+  uint64_t total = (uint64_t)bpr * height;
+  if (a_len < total || b_len < total || out_len < total || !isfinite(cut_thresh))
+    return 0uLL;
+  BsInterpPlan plan;
+  int st = bs_interp_setup(&plan, a, b, out, (uint32_t)width, (uint32_t)height, cut_thresh);
+  if (st != 1) return (uint64_t)st;
+  if (!plan.simple) {
+    bs_rows(plan.h4, interp_down4_cb, &plan);
+    bs_interp_build8(&plan);
+    if (bs_interp_is_cut(&plan, cut_thresh)) {
+      bs_interp_free(&plan);
+      return 2uLL;
+    }
+    bs_rows(plan.g8h, interp_coarse_cb, &plan);
+    bs_rows(plan.g4h, interp_fine_cb, &plan);
+    bs_interp_median_flow(&plan);
+  }
+  bs_rows(plan.h, interp_warp_cb, &plan);
+  bs_interp_free(&plan);
   return 1uLL;
 }

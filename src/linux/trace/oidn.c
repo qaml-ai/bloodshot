@@ -31,6 +31,7 @@ enum {
   BS_OIDN_QUALITY_FAST = 4,
   BS_OIDN_QUALITY_BALANCED = 5,
   BS_OIDN_QUALITY_HIGH = 6,
+  BS_OIDN_STORAGE_MANAGED = 3,
   BS_OIDN_HALF_PIXEL_BYTES = 8,
   BS_OIDN_FLOAT_PIXEL_BYTES = 16,
 };
@@ -39,14 +40,14 @@ typedef enum { BS_OIDN_AUX_PREFILTER = 0, BS_OIDN_AUX_CLEAN = 1, BS_OIDN_AUX_NOI
 typedef enum { BS_OIDN_DEV_AUTO = 0, BS_OIDN_DEV_CUDA = 1, BS_OIDN_DEV_CPU = 2 } BsOidnDevPref;
 
 typedef struct {
-  bool ready, is_cuda, buf_f32, bound;
+  bool ready, is_cuda, use_managed, buf_f32, bound;
   BsOidnAuxMode aux_mode;
   int version, quality;
   void *lib;
   OidnDevice dev;
   OidnFilter filter, albedo_filter, normal_filter;
   OidnBuffer oidn_buf[3]; // color, albedo, normal
-  void *host_buf[3];      // staging for CUDA; NULL on CPU (writes directly to oidnGetBufferData)
+  void *host_buf[3];      // staging for non-managed CUDA; NULL on CPU or unified managed memory
   V4 *saved_rgb;          // xyz = bypassed pre-OIDN RGB (x < 0 when filtered), w = variance
   size_t buf_bytes, saved_cap;
   uint32_t w, h;
@@ -56,7 +57,9 @@ typedef struct {
   void (*commit_device)(OidnDevice);
   int (*get_device_error)(OidnDevice, const char **);
   int (*get_device_int)(OidnDevice, const char *);
+  bool (*get_device_bool)(OidnDevice, const char *);
   OidnBuffer (*new_buffer)(OidnDevice, size_t);
+  OidnBuffer (*new_buffer_storage)(OidnDevice, size_t, int);
   void (*release_buffer)(OidnBuffer);
   void *(*get_buffer_data)(OidnBuffer);
   void (*write_buffer)(OidnBuffer, size_t, size_t, const void *);
@@ -233,8 +236,10 @@ static bool oidn_load_lib(void) {
   const struct { void *dst; const char *name; bool req; } syms[] = {
     { &g_oidn.is_cuda_supported, "oidnIsCUDADeviceSupported", false },
     { &g_oidn.get_device_int, "oidnGetDeviceInt", false },
+    { &g_oidn.get_device_bool, "oidnGetDeviceBool", false },
     { &g_oidn.set_filter_int, "oidnSetFilterInt", false },
     { &g_oidn.get_buffer_data, "oidnGetBufferData", false },
+    { &g_oidn.new_buffer_storage, "oidnNewBufferWithStorage", false },
     { &g_oidn.new_device, "oidnNewDevice", true },
     { &g_oidn.release_device, "oidnReleaseDevice", true },
     { &g_oidn.commit_device, "oidnCommitDevice", true },
@@ -315,6 +320,9 @@ static bool oidn_init_device(bool prefer_cuda, bool mist, int quality, BsOidnAux
   g_oidn.commit_device(g_oidn.dev);
   if (!oidn_check_err("oidnCommitDevice")) { oidn_teardown_device(); return false; }
   g_oidn.version = g_oidn.get_device_int ? g_oidn.get_device_int(g_oidn.dev, "version") : 0;
+  g_oidn.use_managed = is_cuda && g_oidn.get_device_bool && g_oidn.new_buffer_storage &&
+                       g_oidn.get_buffer_data &&
+                       g_oidn.get_device_bool(g_oidn.dev, "managedMemorySupported");
   if (!oidn_new_rt_filter(&g_oidn.filter, true, quality, "oidnNewFilter(RT)")) { oidn_teardown_device(); return false; }
   g_oidn.set_filter_bool(g_oidn.filter, "cleanAux", aux_mode != BS_OIDN_AUX_NOISY);
   if (!oidn_check_err("oidnSetFilterBool")) { oidn_teardown_device(); return false; }
@@ -339,7 +347,7 @@ static bool oidn_ensure_bufs(uint32_t w, uint32_t h, bool f32, bool *rebound) {
   size_t px = f32 ? (size_t)BS_OIDN_FLOAT_PIXEL_BYTES : (size_t)BS_OIDN_HALF_PIXEL_BYTES;
   size_t n = (size_t)w * (size_t)h;
   size_t need = n * px;
-  bool need_staging = g_oidn.is_cuda || !g_oidn.get_buffer_data;
+  bool need_staging = (g_oidn.is_cuda && !g_oidn.use_managed) || !g_oidn.get_buffer_data;
   if (g_oidn.buf_f32 == f32 && g_oidn.buf_bytes >= need && g_oidn.saved_cap >= n &&
       g_oidn.oidn_buf[0] && g_oidn.oidn_buf[1] && g_oidn.oidn_buf[2] &&
       (!need_staging || (g_oidn.host_buf[0] && g_oidn.host_buf[1] && g_oidn.host_buf[2])))
@@ -348,7 +356,9 @@ static bool oidn_ensure_bufs(uint32_t w, uint32_t h, bool f32, bool *rebound) {
   g_oidn.saved_rgb = malloc(n * sizeof(V4));
   if (!g_oidn.saved_rgb) goto oom;
   for (int i = 0; i < 3; ++i) {
-    g_oidn.oidn_buf[i] = g_oidn.new_buffer(g_oidn.dev, need);
+    g_oidn.oidn_buf[i] = g_oidn.use_managed
+                             ? g_oidn.new_buffer_storage(g_oidn.dev, need, BS_OIDN_STORAGE_MANAGED)
+                             : g_oidn.new_buffer(g_oidn.dev, need);
     if (!g_oidn.oidn_buf[i] || !oidn_check_err("oidnNewBuffer")) {
       if (!g_oidn_err[0]) snprintf(g_oidn_err, sizeof g_oidn_err, "BLOODSHOT_DENOISE=oidn: oidnNewBuffer failed");
       oidn_release_bufs();
@@ -604,7 +614,7 @@ const char *pt_oidn_denoise(Exposure *e, bool prefer_cuda) {
   }
   double init_ms = log_info ? (pt_clock_ms() - t_init0) : 0.0;
   if (ok) {
-    bool use_staging = g_oidn.is_cuda || !g_oidn.get_buffer_data;
+    bool use_staging = (g_oidn.is_cuda && !g_oidn.use_managed) || !g_oidn.get_buffer_data;
     void *p0 = use_staging ? g_oidn.host_buf[0] : g_oidn.get_buffer_data(g_oidn.oidn_buf[0]);
     void *p1 = use_staging ? g_oidn.host_buf[1] : g_oidn.get_buffer_data(g_oidn.oidn_buf[1]);
     void *p2 = use_staging ? g_oidn.host_buf[2] : g_oidn.get_buffer_data(g_oidn.oidn_buf[2]);

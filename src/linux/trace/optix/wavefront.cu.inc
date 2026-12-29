@@ -512,12 +512,12 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
   }
 }
 
-extern "C" __global__ __launch_bounds__(256, 3)
+extern "C" __global__ __launch_bounds__(256, 2)
 void wf_shade_d0_rigid(WfQueues q, unsigned tx, unsigned ty, unsigned tw,
                        unsigned th, unsigned sbase, unsigned sbatch) {
   wf_shade_d0_impl<true>(q, tx, ty, tw, th, sbase, sbatch);
 }
-extern "C" __global__ __launch_bounds__(256, 3)
+extern "C" __global__ __launch_bounds__(256, 2)
 void wf_shade_d0_general(WfQueues q, unsigned tx, unsigned ty, unsigned tw,
                          unsigned th, unsigned sbase, unsigned sbatch) {
   wf_shade_d0_impl<false>(q, tx, ty, tw, th, sbase, sbatch);
@@ -527,7 +527,7 @@ void wf_shade_dn_rigid(WfQueues q, unsigned tx, unsigned ty, unsigned tw,
                        unsigned th, unsigned sbase, unsigned depth, unsigned cbuf) {
   wf_shade_dn_impl<true>(q, tx, ty, tw, th, sbase, depth, cbuf);
 }
-extern "C" __global__ __launch_bounds__(256, 3)
+extern "C" __global__ __launch_bounds__(256, 2)
 void wf_shade_dn_general(WfQueues q, unsigned tx, unsigned ty, unsigned tw,
                          unsigned th, unsigned sbase, unsigned depth, unsigned cbuf) {
   wf_shade_dn_impl<false>(q, tx, ty, tw, th, sbase, depth, cbuf);

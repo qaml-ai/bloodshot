@@ -44,6 +44,31 @@ priv fn write_bgra_png(spec: CanvasSpec, bgra: [u8], out_path: str) needs { std.
     write_rgba_png_window(rgba.view_of(), w, h, spec.theme, out_path)?
 }
 
+/// Queues a premultiplied BGRA8 PNG write on a background worker (Linux) so encoding overlaps
+/// the next frame's render. Callers must call `flush_png_writes()` before relying on disk state.
+priv fn write_bgra_png_async(spec: CanvasSpec, bgra: [u8], out_path: str) needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
+    let w = spec.width_px.to_u64()
+    let h = spec.height_px.to_u64()
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
+        let tmp = staged_png_path(out_path, "PNG")?
+        let rc = Host.image_write_png_async(tmp, out_path, bgra, w, h, 1u32)
+        if rc == 1u64 { return }
+        if rc != 2u64 {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "failed to write PNG to '$out_path'"))
+        }
+    }
+    let rgba = nearest_upscale_crop_bgra_to_rgba(bgra, w, 0, 0, w, h, 1)
+    write_rgba_png_window(rgba.view_of(), w, h, spec.theme, out_path)?
+}
+
+/// Waits for all queued `write_bgra_png_async` jobs to finish and propagates any background error.
+priv fn flush_png_writes() needs { Host } fails { Error } {
+    if Host.image_flush_png() == 0u64 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Media, "background PNG write failed"))
+    }
+}
+
 /// Reads the finished float-canvas frame as 16-bit straight-alpha sRGB RGBA and writes it
 /// atomically to `out_path` when `spec.deep` is true. Returns `false` when `spec.deep` is false;
 /// fails closed if a deep-canvas readback returns an error.

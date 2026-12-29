@@ -53,7 +53,7 @@ typedef struct {
   float outer[16];
   uint32_t group;
   WGPUTexture surface;
-  bool drawn, ready, finished, high, grade, deep;
+  bool drawn, ready, finished, high, grade, deep, direct_plate;
   float cinema[BS_PRINT_SLOTS];
   Negative film;
   uint64_t exr_handle, exr_picture;
@@ -303,7 +303,7 @@ uint64_t bloodshot_canvas_begin(uint64_t av, uint32_t blur, float weight,
   if (av)
     return fail("use ffmpeg for Linux export");
   frame.error[0] = 0;
-  frame.drawn = frame.ready = false;
+  frame.drawn = frame.ready = frame.direct_plate = false;
   frame.finished = frame.film.traced = false;
   frame.exr_handle = 0;
   const bool deep = (flags & BS_CANVAS_BEGIN_DEEP) != 0u;
@@ -336,6 +336,22 @@ uint64_t bloodshot_canvas_try_batch(const void *quads, uint64_t nq,
         frame.params.paper[i] = q.fill[i];
   }
   if (nm && !draw_child(images, nm)) frame.aborted = true;
+  if (!nq && !nt && !nm && !other && frame.armed && !frame.high && !selected && !frame.deep &&
+      frame.film.active && !frame.stamps && !frame.count && !geometry.count && !frame.group &&
+      !frame.surface && !frame.params.layer[BS_LAYER_BLUR] && !frame.params.layer[BS_LAYER_ROUTE] &&
+      !(frame.params.flags & (BS_CANVAS_LAYER | BS_CANVAS_HUD | BS_CANVAS_LENS)) &&
+      (frame.params.flags & BS_CANVAS_SINGLE_FINAL) == BS_CANVAS_SINGLE_FINAL &&
+      frame.params.weight == 1.0f) {
+    const char *d = getenv("BLOODSHOT_PURE3D_DIRECT");
+    bool linked = false;
+    for (unsigned i = 0; i < UI_MAX_EXTERNAL; ++i) linked |= frame.links[i] != 0;
+    if (!linked && (!d || strcmp(d, "0") != 0)) {
+      blood_linux_post_next(frame.host, NULL, NULL);
+      frame.armed = false;
+      frame.drawn = frame.ready = frame.direct_plate = true;
+      return 1;
+    }
+  }
   (void)tris;
   (void)nt;
   (void)other;
@@ -570,6 +586,12 @@ uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t n, uint32_t w,
   if (!out || !w || !h || (uint64_t)w * h > n / 4u)
     return fail("GPU canvas output BGRA slice too small");
   if (!frame.finished || frame.w != w || frame.h != h) return 0;
+  if (frame.direct_plate) {
+    double stamp = pt_timer();
+    const char *err = bs_develop_bgra(&frame.film, frame.cinema, frame.params.seed, out);
+    pt_elapsed(&stamp, "grade_direct");
+    return err ? fail(err) : 1;
+  }
   if (frame.film.traced && frame.film.scene.optix) return read_shutter(out);
   bool ok = (frame.high
                  ? ui_gpu_read_pixels(high, out, n)

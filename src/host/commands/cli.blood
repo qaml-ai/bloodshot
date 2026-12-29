@@ -143,10 +143,49 @@ priv fn still_uses_shutter(opts_cli: FilmCli) -> bool {
         || opts_cli.no_dither
 }
 
+priv fn parse_stills_interp_env() -> (u64, f32) needs { Host } fails { Error } {
+    let cfg = std.buf.filled<u8>(8, 0u8)
+    let sl = std.buf.slice_mut<u8>(mut cfg, 0, 8)
+    let empty: Vec<u8> = []
+    if Host.image_interp_bgra(empty.view_of(), empty.view_of(), mut sl, 0u64, 0u64, 0.0f32) == 0u64 {
+        fail err(ErrorKind.Cli, "invalid BLOODSHOT_FRAME_INTERP (expected 1 or 2) or BLOODSHOT_FRAME_INTERP_CUT (expected 0.0..1.0)")
+    }
+    let step = sl[0].to_u64() | (sl[1].to_u64() << 8) | (sl[2].to_u64() << 16) | (sl[3].to_u64() << 24)
+    let bits = sl[4].to_u32() | (sl[5].to_u32() << 8) | (sl[6].to_u32() << 16) | (sl[7].to_u32() << 24)
+    (step, std.f32.from_bits(bits))
+}
+
+priv fn stills_fetch_keyframe<Rig: Painter>(
+    mut reader: SceneReader, scene: Scene<Rig>, blur: BlurConfig, shutter_ranges: [ShutterRange],
+    target: u64, pin_slot: u64, size: u64,
+    mut kf0: buf<u8>, mut kf1: buf<u8>, mut kf_id: [u64; 2], mut kf_ok: [bool; 2], mut kf_lru: u64,
+) -> u64 needs { ui.WindowHost, Host } fails { Error } {
+    if kf_ok[0] && kf_id[0] == target { return 0u64 }
+    if kf_ok[1] && kf_id[1] == target { return 1u64 }
+    let slot = if pin_slot == 0u64 { 1u64 } else if pin_slot == 1u64 { 0u64 } else {
+        let pick = kf_lru
+        kf_lru = 1u64 - kf_lru
+        pick
+    }
+    let fb = blur_for_frame(blur, shutter_ranges, target)
+    if slot == 0u64 {
+        let sl = std.buf.slice_mut<u8>(mut kf0, 0, size)
+        reader.read_bgra(scene, target, fb, mut sl)?
+    } else {
+        let sl = std.buf.slice_mut<u8>(mut kf1, 0, size)
+        reader.read_bgra(scene, target, fb, mut sl)?
+    }
+    kf_id[slot] = target
+    kf_ok[slot] = true
+    slot
+}
+
 priv fn run_cli_stills<Rig: Painter>(
     scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, shutter_ranges: [ShutterRange], opts_cli: FilmCli, dir: str,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host, TextHost } fails { Error } {
-    let frames = pick_frames(opts_cli.at, spec.fps, total_frames_for(scene.duration_ns, spec.fps))?
+    let total_f = total_frames_for(scene.duration_ns, spec.fps)
+    let frames = pick_frames(opts_cli.at, spec.fps, total_f)?
+    let (interp_step, cut_thresh) = parse_stills_interp_env()?
     try { std.sys.Fs.make_dir_all(dir)? } catch {
         std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to create stills directory '$dir'")
     }
@@ -167,6 +206,15 @@ priv fn run_cli_stills<Rig: Painter>(
         let tile_size = if sheet.columns > 0 { spec.frame_bytes() } else { 0u64 }
         let tile = std.buf.filled<u8>(tile_size, 0u8)
         let pixels = std.buf.filled<u8>(size, 0u8)
+        let use_interp = interp_step == 2u64 && sheet.columns == 0 && !opts_cli.negative && !output.deep
+        let kf_size = if use_interp { size } else { 0u64 }
+        let kf0 = std.buf.filled<u8>(kf_size, 0u8)
+        let kf1 = std.buf.filled<u8>(kf_size, 0u8)
+        let kf_id: [u64; 2] = [0u64, 0u64]
+        let kf_ok: [bool; 2] = [false, false]
+        let kf_lru = 0u64
+        let out_w = output.width_px.to_u64()
+        let out_h = output.height_px.to_u64()
         for frame in frames {
             let before = std.sys.Clock.now()
             let path = "$dir/f$frame.png"
@@ -174,32 +222,75 @@ priv fn run_cli_stills<Rig: Painter>(
                 if !opts_cli.json { println_out("stills: skipped $path (resumed)")? }
                 continue
             }
-            let dst = std.buf.slice_mut<u8>(mut pixels, 0, size)
             reader.window.late_flush = false
             let frame_blur = blur_for_frame(blur, shutter_ranges, frame)
-            if sheet.columns > 0 {
-                let scratch = std.buf.slice_mut<u8>(mut tile, 0, tile_size)
-                reader.read_sheet(scene, frame, frame_blur, sheet, mut scratch, mut dst)?
-            } else if opts_cli.negative {
-                reader.read_negative(scene, frame, frame_blur, mut dst, "$dir/f$frame.exr")?
+            let direct_slot = 2u64
+            if use_interp {
+                if (frame & 1u64) == 0u64 || frame + 1u64 >= total_f {
+                    direct_slot = stills_fetch_keyframe(
+                        mut reader, scene, blur, shutter_ranges, frame, 2u64, size,
+                        mut kf0, mut kf1, mut kf_id, mut kf_ok, mut kf_lru,
+                    )?
+                } else {
+                    let sa = stills_fetch_keyframe(
+                        mut reader, scene, blur, shutter_ranges, frame - 1u64, 2u64, size,
+                        mut kf0, mut kf1, mut kf_id, mut kf_ok, mut kf_lru,
+                    )?
+                    let sb = stills_fetch_keyframe(
+                        mut reader, scene, blur, shutter_ranges, frame + 1u64, sa, size,
+                        mut kf0, mut kf1, mut kf_id, mut kf_ok, mut kf_lru,
+                    )?
+                    let sl_a = if sa == 0u64 { std.buf.slice<u8>(kf0, 0, size) } else { std.buf.slice<u8>(kf1, 0, size) }
+                    let sl_b = if sb == 0u64 { std.buf.slice<u8>(kf0, 0, size) } else { std.buf.slice<u8>(kf1, 0, size) }
+                    let dst = std.buf.slice_mut<u8>(mut pixels, 0, size)
+                    let rc = Host.image_interp_bgra(sl_a, sl_b, mut dst, out_w, out_h, cut_thresh)
+                    if rc == 2u64 {
+                        reader.read_bgra(scene, frame, frame_blur, mut dst)?
+                    } else if rc == 0u64 {
+                        fail err(ErrorKind.Host, "frame $frame: motion-compensated interpolation failed")
+                    }
+                }
             } else {
-                reader.read_bgra(scene, frame, frame_blur, mut dst)?
+                let dst = std.buf.slice_mut<u8>(mut pixels, 0, size)
+                if sheet.columns > 0 {
+                    let scratch = std.buf.slice_mut<u8>(mut tile, 0, tile_size)
+                    reader.read_sheet(scene, frame, frame_blur, sheet, mut scratch, mut dst)?
+                } else if opts_cli.negative {
+                    reader.read_negative(scene, frame, frame_blur, mut dst, "$dir/f$frame.exr")?
+                } else {
+                    reader.read_bgra(scene, frame, frame_blur, mut dst)?
+                }
             }
             if reader.window.late_flush {
                 std.sys.Stdio.eprintln("stills: frame $frame outlived the UI offscreen GPU wait and was drained to completion")
             }
             let ready = std.sys.Clock.now()
             if !(sheet.columns == 0 && try_write_canvas_rgba16_png(output, path)?) {
-                write_bgra_png(output, std.buf.slice<u8>(pixels, 0, size), path)?
+                let src_sl = if direct_slot == 0u64 {
+                    std.buf.slice<u8>(kf0, 0, size)
+                } else if direct_slot == 1u64 {
+                    std.buf.slice<u8>(kf1, 0, size)
+                } else {
+                    std.buf.slice<u8>(pixels, 0, size)
+                }
+                if frames.len() > 1 {
+                    write_bgra_png_async(output, src_sl, path)?
+                } else {
+                    write_bgra_png(output, src_sl, path)?
+                }
             }
             let t_ns = frame_to_ns(frame, spec.fps)
             if opts_cli.json {
                 timings.push(StillTiming { frame, t_ns, read_ns: ready - before, png_ns: std.sys.Clock.now() - ready })
             } else { println_out("stills: wrote $path at ${format_timecode(t_ns)}")? }
         }
+        flush_png_writes()?
         .None
     } catch {
-        e => .Some(e)
+        e => {
+            let _ = Host.image_flush_png()
+            .Some(e)
+        }
     }
     reader.close()
     if problem is .Some(failure) { fail failure }

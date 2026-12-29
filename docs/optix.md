@@ -80,7 +80,14 @@ change to the film.
   (Ada/Blackwell), indirect bounces reorder via `optixTraverse`/`optixReorder`
   (`BLOODSHOT_OPTIX_SER=0|1|2`, default `2` for bounce depth ≥ 1). Grading,
   photon passes, probe bakes, direct-light seed passes and other auxiliary
-  processing stay on the host. The shutter still uses the Linux Vulkan canvas.
+  processing stay on the host. Single-tap pure-3D frames without 2D overlays
+  develop and pack BGRA8 directly on the host (skipping Vulkan shutter upload
+  and double readback, cutting ~108 MiB RSS while matching the Vulkan shutter
+  within `max_err <= 1` / `>= 82 dB` PSNR; set `BLOODSHOT_PURE3D_DIRECT=0` to
+  force the Vulkan shutter). Multi-frame `--stills` chunks encode opaque PNGs
+  asynchronously on a bounded 2-worker `libpng` pool (`BLOODSHOT_SYNC_PNG=1`
+  forces synchronous writes), overlapping PNG encoding with the next frame's
+  GPU work while producing byte-identical files.
   The renderer keeps pipelines, compacted static triangle BLASes, textures,
   environments and the most recent scene resident across frames (with zero-copy
   coherent access on integrated GB10). Celadon uses a fixed sample key, so use
@@ -90,12 +97,38 @@ change to the film.
 * **Staged wavefront path tracing (opt-in)** splits multi-bounce device
   shading into traversal-only OptiX passes (`wf_trace.optixir`) and compact
   CUDA shade/compaction/resolve kernels (`wf_kernels.ptx`) over L2-sized 2D
-  screen tiles. Enable with `BLOODSHOT_OPTIX_WAVEFRONT=1` (override tile edge
-  with `BLOODSHOT_OPTIX_WF_TILE=16..256`; auto-sized to GB10's L2 budget by
+  screen tiles with zero register spills on `sm_121`. Enable with
+  `BLOODSHOT_OPTIX_WAVEFRONT=1` (override tile edge with
+  `BLOODSHOT_OPTIX_WF_TILE=16..256`; auto-sized to GB10's L2 budget by
   default). Scenes requiring host shading, glass (`ior > 1`), or
   `SphereCloud3D` automatically fall back to the megakernel. Wavefront
   preserves per-pixel Sobol/sample reduction order and byte-identical
   reverse-order replay.
+
+## Fast throughput modes (opt-in quality tradeoffs)
+
+Beyond the zero-loss wins above (wavefront spill elimination, managed OIDN
+buffers, pure-3D direct grading, and async PNG encoding), three opt-in controls
+trade controlled quality for 2×–4.7× total throughput while preserving
+deterministic same-backend replay and `--resume` stamp validation:
+
+| Env var | Values | Default | Effect / Tradeoff |
+| --- | --- | --- | --- |
+| `BLOODSHOT_DENOISE_QUALITY` | `high`, `balanced`, `fast` | `high` | `fast` cuts 1080p GB10 OIDN time ~39 ms → ~18 ms with subtle softening (~42–55 dB vs `high`). |
+| `BLOODSHOT_TRACE_SCALE` | `0.25`..`1.0` | `1.0` (unset) | Traces and denoises `Scene3D` at scaled even-aligned resolution (e.g. `0.75` → `1440×810` for 1080p), then upscales the linear HDR plate via anti-ringing Catmull-Rom before grading and native-res 2D UI compositing. Note: AOV EXRs reflect the scaled trace size. |
+| `BLOODSHOT_FRAME_INTERP` | `1`, `2` | `1` (unset) | In `--stills`, renders even keyframes (`2k`) and synthesizes odd frames (`2k+1`) deterministically from `(2k, 2k+2)` via hierarchical bidirectional block-matching optical flow with occlusion blending. Forward and reverse `--at` orders are byte-identical (`cmp`). Fast camera motion/rotations can soften fine detail on odd frames. |
+| `BLOODSHOT_FRAME_INTERP_CUT` | `0.0`..`1.0` | `0.14` | Normalized luma MAD threshold above which an odd frame automatically falls back to rendering the true frame (`0` disables cut fallback). |
+
+Recommended starting points on DGX Spark GB10 (all with
+`BLOODSHOT_TRACE=optix BLOODSHOT_OPTIX_WAVEFRONT=1 BLOODSHOT_DENOISE=oidn`):
+
+* **Lossless fast default:** `BLOODSHOT_SPP=24` (~1.3–1.5× faster than prior
+  `main`, ~180–200 MiB lower RSS, `>= 82 dB` parity).
+* **Balanced high-speed (no temporal artifacts):**
+  `BLOODSHOT_SPP=24 BLOODSHOT_DENOISE_QUALITY=fast BLOODSHOT_TRACE_SCALE=0.75`
+  (~2.3–2.6× faster on Celadon/Raid/Vesper, crisp native-res 2D UI).
+* **Maximum speed (smooth 60 fps motion):** add `BLOODSHOT_FRAME_INTERP=2`
+  (~4.2–4.7× faster total incl. PNG encode; byte-exact reverse replay).
 
 ## Open Image Denoise on Linux
 
@@ -139,8 +172,12 @@ ln -sfn "$HOME/.local/opt/oidn-2.5.1" "$HOME/.local/opt/oidn"
 ```
 
 Using `-DOIDN_DEVICE_CUDA_API=Driver` shares the primary CUDA context cleanly
-with OptiX (on GB10 1080p: ~40 ms `high` / ~25 ms `balanced` on CUDA vs
-~730 ms on 20-core Grace CPU). Run `pathtrace_linux_oidn_tests` to verify.
+with OptiX. When CUDA reports `managedMemorySupported` (such as GB10 unified
+memory), the Linux OIDN loader allocates `OIDN_STORAGE_MANAGED` buffers
+directly, avoiding ~49 MiB of duplicate host staging buffers and eliminating
+per-frame upload/readback copies (~39 ms `high` / ~18 ms `fast` at 1080p on
+GB10 CUDA vs ~730 ms on 20-core Grace CPU). Run `pathtrace_linux_oidn_tests`
+to verify.
 
 ### Reproducibility and limits
 

@@ -1,0 +1,360 @@
+/// Hermetic tests for async PNG encoding, deterministic motion-compensated BGRA frame
+/// interpolation (`BLOODSHOT_FRAME_INTERP`), pure-3D direct grade/resolve parity
+/// (`BLOODSHOT_PURE3D_DIRECT`), and scaled Scene3D tracing (`BLOODSHOT_TRACE_SCALE`).
+namespace bloodshot
+
+priv fn make_gradient_bgra(w: u64, h: u64, alpha: u8, bias: u64) -> Vec<u8> {
+    let out = Vec.filled(w * h * 4, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            out[i] = ((x * 3 + y + bias) & 255).to_u8()
+            out[i + 1] = ((x + y * 4 + bias * 2) & 255).to_u8()
+            out[i + 2] = (((x ^ y) * 2 + bias * 3) & 255).to_u8()
+            out[i + 3] = alpha
+        }
+    }
+    out
+}
+
+priv fn make_box_bgra(w: u64, h: u64, bx: u64, by: u64, bw: u64, bh: u64) -> Vec<u8> {
+    let out = Vec.filled(w * h * 4, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let inside = x >= bx && x < bx + bw && y >= by && y < by + bh
+            if inside {
+                let lx = x - bx
+                let ly = y - by
+                out[i] = (40 + lx * 5).to_u8()
+                out[i + 1] = (180 + ly * 2).to_u8()
+                out[i + 2] = (220 - lx).to_u8()
+                out[i + 3] = 255u8
+            } else {
+                out[i] = 18u8
+                out[i + 1] = 22u8
+                out[i + 2] = 28u8
+                out[i + 3] = 255u8
+            }
+        }
+    }
+    out
+}
+
+priv fn bgra_mae_and_max(a: [u8], b: [u8]) -> (f64, u32) {
+    let n = std.num.min<u64>(a.len(), b.len())
+    let sum = 0u64
+    let mx = 0u32
+    for i in 0..n {
+        let av = a[i].to_i32()
+        let bv = b[i].to_i32()
+        let d = (if av >= bv { av - bv } else { bv - av }).to_u32()
+        sum += d.to_u64()
+        if d > mx { mx = d }
+    }
+    let mae = if n > 0 { sum.to_f64() / n.to_f64() } else { 0.0 }
+    (mae, mx)
+}
+
+test "bloodshot.capture: async PNG writer matches sync bytes, handles duplicate targets, translucency and errors" {
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("fast-async-png")
+        let dir = "target/fast-async-png-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let spec = CanvasSpec {
+            width_px: EvenPx(64u32), height_px: EvenPx(48u32), scale: .OneX, ..CanvasSpec.hd1080p60()
+        }
+        let opaque = make_gradient_bgra(64, 48, 255u8, 7)
+        let sync_path = "$dir/sync.png"
+        write_bgra_png(spec, opaque.view_of(), sync_path)?
+        let sync_bytes = std.sys.Fs.read(sync_path)?
+
+        for i in 0..4 {
+            write_bgra_png_async(spec, opaque.view_of(), "$dir/async_$i.png")?
+        }
+        // Queue two writes to the same destination back-to-back to exercise the
+        // duplicate-destination synchronization guard in Linux PngPool.
+        let alt = make_gradient_bgra(64, 48, 255u8, 99)
+        write_bgra_png_async(spec, alt.view_of(), "$dir/dup.png")?
+        write_bgra_png_async(spec, opaque.view_of(), "$dir/dup.png")?
+        flush_png_writes()?
+
+        for i in 0..4 {
+            let got = std.sys.Fs.read("$dir/async_$i.png")?
+            assert std.bytes.eq(got.view_of(), sync_bytes.view_of())
+        }
+        let dup_got = std.sys.Fs.read("$dir/dup.png")?
+        assert std.bytes.eq(dup_got.view_of(), sync_bytes.view_of())
+
+        // Translucent BGRA triggers fallback code 2 from the fast direct encoder.
+        let semi = make_gradient_bgra(64, 48, 128u8, 3)
+        let rc_semi = Host.image_write_png_async(
+            "$dir/semi.tmp.png", "$dir/semi.png", semi.view_of(), 64u64, 48u64, 1u32,
+        )
+        assert rc_semi == 2u64
+        write_bgra_png_async(spec, semi.view_of(), "$dir/semi.png")?
+        flush_png_writes()?
+        assert std.sys.Fs.exists("$dir/semi.png")?
+
+        // Error against a missing parent directory must be reported on enqueue or flush,
+        // and the pool must stay usable afterward.
+        let failed = try {
+            write_bgra_png_async(spec, opaque.view_of(), "$dir/missing-sub/out.png")?
+            flush_png_writes()?
+            false
+        } catch { Error { .. } => true }
+        assert failed
+
+        write_bgra_png_async(spec, opaque.view_of(), "$dir/after_err.png")?
+        flush_png_writes()?
+        assert std.bytes.eq(std.sys.Fs.read("$dir/after_err.png")?.view_of(), sync_bytes.view_of())
+    }
+}
+
+test "bloodshot.capture: BGRA optical-flow frame interpolator tracks block motion, detects cuts and replays identically" {
+    provide { Host } {
+        let w = 128u64
+        let h = 96u64
+        let bytes = w * h * 4
+
+        // Static frames reproduce exact pixels.
+        let grad = make_gradient_bgra(w, h, 255u8, 11)
+        let out_static = std.buf.filled<u8>(bytes, 0u8)
+        let sl_static = std.buf.slice_mut<u8>(mut out_static, 0, bytes)
+        assert Host.image_interp_bgra(grad.view_of(), grad.view_of(), mut sl_static, w, h, 0.14f32) == 1u64
+        let (static_mae, static_max) = bgra_mae_and_max(grad.view_of(), std.buf.slice<u8>(out_static, 0, bytes))
+        assert static_max == 0u32 && static_mae == 0.0
+
+        // Translating square: a at (36, 32), b at (48, 36), true midpoint at (42, 34).
+        let fa = make_box_bgra(w, h, 36, 32, 28, 28)
+        let fb = make_box_bgra(w, h, 48, 36, 28, 28)
+        let fmid = make_box_bgra(w, h, 42, 34, 28, 28)
+        let naive = Vec.filled(bytes, 0u8)
+        for i in 0..bytes {
+            naive[i] = ((fa[i].to_u32() + fb[i].to_u32() + 1u32) >> 1u32).to_u8()
+        }
+        let out1 = std.buf.filled<u8>(bytes, 0u8)
+        {
+            let sl1 = std.buf.slice_mut<u8>(mut out1, 0, bytes)
+            assert Host.image_interp_bgra(fa.view_of(), fb.view_of(), mut sl1, w, h, 0.14f32) == 1u64
+        }
+        let out2 = std.buf.filled<u8>(bytes, 0u8)
+        {
+            let sl2 = std.buf.slice_mut<u8>(mut out2, 0, bytes)
+            assert Host.image_interp_bgra(fa.view_of(), fb.view_of(), mut sl2, w, h, 0.14f32) == 1u64
+        }
+        assert std.bytes.eq(std.buf.slice<u8>(out1, 0, bytes), std.buf.slice<u8>(out2, 0, bytes))
+
+        let (naive_mae, _) = bgra_mae_and_max(naive.view_of(), fmid.view_of())
+        let (warp_mae, _) = bgra_mae_and_max(std.buf.slice<u8>(out1, 0, bytes), fmid.view_of())
+        assert naive_mae > 1.0 && warp_mae < naive_mae * 0.45
+
+        // Scene cut detection returns 2 when luma MAD exceeds threshold, and blends when cut_thresh == 0.
+        let dark = Vec.filled(bytes, 10u8)
+        let bright = Vec.filled(bytes, 230u8)
+        for i in 0..(w * h) {
+            dark[i * 4 + 3] = 255u8
+            bright[i * 4 + 3] = 255u8
+        }
+        {
+            let sl_cut = std.buf.slice_mut<u8>(mut out1, 0, bytes)
+            assert Host.image_interp_bgra(dark.view_of(), bright.view_of(), mut sl_cut, w, h, 0.14f32) == 2u64
+            assert Host.image_interp_bgra(dark.view_of(), bright.view_of(), mut sl_cut, w, h, 0.0f32) == 1u64
+        }
+
+        // Small frame (<64 px) exercises the simple fallback path + cut check.
+        let sm_bytes = 32u64 * 32u64 * 4u64
+        let sa = make_gradient_bgra(32, 32, 255u8, 1)
+        let sb = make_gradient_bgra(32, 32, 255u8, 2)
+        let so = std.buf.filled<u8>(sm_bytes, 0u8)
+        let sl_so = std.buf.slice_mut<u8>(mut so, 0, sm_bytes)
+        assert Host.image_interp_bgra(sa.view_of(), sb.view_of(), mut sl_so, 32u64, 32u64, 0.14f32) == 1u64
+        let s_dark = Vec.filled(sm_bytes, 10u8)
+        let s_bright = Vec.filled(sm_bytes, 230u8)
+        assert Host.image_interp_bgra(s_dark.view_of(), s_bright.view_of(), mut sl_so, 32u64, 32u64, 0.14f32) == 2u64
+    }
+}
+
+@derive(Copy)
+priv struct MovingOrbRig {
+    priv floor: MeshId
+    priv orb: MeshId
+    priv panel: MeshId
+}
+
+impl Painter for MovingOrbRig {
+    fn draw(r: MovingOrbRig, sample: Sample, mut st: Stage, mut _v: ui.View<PreviewMsg>) {
+        let shift = sample.frame.to_f32() * 0.12 - 0.18
+        let cam = Camera3D { eye: v3(0.0, 0.75, 3.2), target: v3(0.0, 0.15, 0.0), fov_y_deg: 36.0, focus_distance: 3.2 }
+        st.scene3d.begin(cam, Trace3D {
+            sample_key: .Some(701u64), spp: 4u32, bounces: 2u32, denoise_passes: 0u32,
+            environment: v3(0.08, 0.10, 0.14), zenith: v3(0.20, 0.24, 0.34), dome_power: 1.0,
+        })
+        st.scene3d.area_light(r.panel, v3(1.8, 2.2, 1.8), v3(0.0, 0.1, 0.0), v3(0.0, 1.0, 0.0),
+            1.4, 1.4, v3(18.0, 17.0, 16.0))
+        st.scene3d.instance(r.floor, Transform3D.at(v3(0.0, -0.45, 0.0)).pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+            Material3D { albedo: v3(0.28, 0.31, 0.36), roughness: 0.65 })
+        st.scene3d.instance(r.orb, Transform3D.at(v3(shift, 0.15, 0.0)),
+            Material3D { albedo: v3(0.75, 0.44, 0.22), roughness: 0.28, metallic: 0.25 })
+        st.set_cinema_grade(gpu.CinemaGrade.studio_neutral())
+    }
+}
+
+priv fn build_moving_orb_scene(_unused: u64) -> Result<Scene<MovingOrbRig>, Error> {
+    let g = Geometry3D {}
+    let floor = g.add(Mesh3D.panel())
+    let orb = g.add(Mesh3D.sphere(0.45, 2))
+    let panel = g.add(Mesh3D.panel())
+    let spec = CanvasSpec {
+        width_px: EvenPx(128u32), height_px: EvenPx(96u32), fps: Fps(24u32), scale: .OneX,
+        shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(0u16), ..CanvasSpec.hd1080p60()
+    }
+    let dur = frame_to_ns(4, spec.fps)
+    .Ok(Scene<MovingOrbRig> {
+        title: "MovingOrb", spec, duration_ns: dur, geometry: move g,
+        rig: MovingOrbRig { floor, orb, panel }, tl: CompiledTimeline.empty(dur), audio: []
+    })
+}
+
+priv fn read_moving_orb_frame(frame: u64) -> Vec<u8> needs { Host, ui.WindowHost } fails { Error } {
+    let scene = build_moving_orb_scene(0)?
+    let reader = SceneReader.open(scene, scene.spec)?
+    let bytes = scene.spec.frame_bytes()
+    let raw = std.buf.filled<u8>(bytes, 0u8)
+    let failure: Option<Error> = try {
+        let sl = std.buf.slice_mut<u8>(mut raw, 0, bytes)
+        reader.read_bgra(scene, frame, BlurConfig { mode: .Fixed { samples: 1u8 } }, mut sl)?
+        .None
+    } catch { e => .Some(e) }
+    reader.close()
+    if failure is .Some(e) { fail e }
+    let out = Vec.filled(bytes, 0u8)
+    let view = std.buf.slice<u8>(raw, 0, bytes)
+    for i in 0..bytes { out[i] = view[i] }
+    out
+}
+
+priv fn spawn_linux_fast_role(role: str, extra: [(str, str)]) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let pairs: Vec<(str, str)> = [("BLOODSHOT_LINUX_FAST_ROLE", role.clone())]
+    for (k, v) in extra { pairs.push((k.clone(), v.clone())) }
+    reexec_self_with_env(
+        ["BLOODSHOT_PURE3D_DIRECT", "BLOODSHOT_TRACE_SCALE", "BLOODSHOT_FRAME_INTERP", "BLOODSHOT_FRAME_INTERP_CUT"],
+        pairs.view_of(),
+    )?
+}
+
+priv fn accept_fast_no_params(mut _p: FilmParams) -> Result<u64, Error> { .Ok(0) }
+
+priv fn run_linux_fast_child(role: str)
+    needs { Host, TextHost, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { Error, std.sys.IoError } {
+    let dir = "target/linux_fast_paths"
+    if role == "direct_off" || role == "direct_on" {
+        let px = read_moving_orb_frame(1)?
+        std.sys.Fs.write("$dir/$role.bgra", px)?
+        return
+    }
+    if role == "scale_75" {
+        let p1 = read_moving_orb_frame(1)?
+        let p2 = read_moving_orb_frame(1)?
+        assert std.bytes.eq(p1.view_of(), p2.view_of())
+        std.sys.Fs.write("$dir/scale_75.bgra", p1)?
+        return
+    }
+    if role == "scale_bad" {
+        let rejected = try {
+            let _ = read_moving_orb_frame(1)?
+            false
+        } catch { Error { detail, .. } => detail.contains("BLOODSHOT_TRACE_SCALE") }
+        assert rejected
+        return
+    }
+    if role == "interp_fwd" || role == "interp_rev" {
+        let at = if role == "interp_fwd" { "f0,f1,f2,f3" } else { "f3,f2,f1,f0" }
+        let out_dir = "$dir/$role"
+        let rc = run_parametric_cli(
+            ["--stills", out_dir, "--at", at.clone(), "--json"],
+            accept_fast_no_params,
+            build_moving_orb_scene,
+        )
+        assert rc == 0u8
+        return
+    }
+    if role == "interp_bad" {
+        let rc = run_parametric_cli(
+            ["--stills", "$dir/interp_bad", "--at", "f0,f1"],
+            accept_fast_no_params,
+            build_moving_orb_scene,
+        )
+        assert rc == 1u8
+        return
+    }
+    fail err(ErrorKind.Host, "unknown linux fast test role '$role'")
+}
+
+test "bloodshot.gpu: Linux pure-3D direct parity, BLOODSHOT_TRACE_SCALE and BLOODSHOT_FRAME_INTERP replay" {
+    if std.os.target_os() != 0u8 { return }
+    provide {
+        Host, TextHost, ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        if std.sys.Env.var("BLOODSHOT_LINUX_FAST_ROLE") is .Some(role) {
+            run_linux_fast_child(role)?
+            return
+        }
+        let dir = "target/linux_fast_paths"
+        let _ = std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let r_off = spawn_linux_fast_role("direct_off", [("BLOODSHOT_PURE3D_DIRECT", "0")])?
+        assert r_off.status is std.sys.Exit.Code { code: 0u8 }
+        let r_on = spawn_linux_fast_role("direct_on", [("BLOODSHOT_PURE3D_DIRECT", "1")])?
+        assert r_on.status is std.sys.Exit.Code { code: 0u8 }
+        let r_sc = spawn_linux_fast_role("scale_75", [("BLOODSHOT_TRACE_SCALE", "0.75")])?
+        assert r_sc.status is std.sys.Exit.Code { code: 0u8 }
+        let r_sb1 = spawn_linux_fast_role("scale_bad", [("BLOODSHOT_TRACE_SCALE", "0.1")])?
+        assert r_sb1.status is std.sys.Exit.Code { code: 0u8 }
+        let r_sb2 = spawn_linux_fast_role("scale_bad", [("BLOODSHOT_TRACE_SCALE", "1.5")])?
+        assert r_sb2.status is std.sys.Exit.Code { code: 0u8 }
+        let r_fwd = spawn_linux_fast_role("interp_fwd", [("BLOODSHOT_FRAME_INTERP", "2")])?
+        assert r_fwd.status is std.sys.Exit.Code { code: 0u8 }
+        let r_rev = spawn_linux_fast_role("interp_rev", [("BLOODSHOT_FRAME_INTERP", "2")])?
+        assert r_rev.status is std.sys.Exit.Code { code: 0u8 }
+        let r_ib = spawn_linux_fast_role("interp_bad", [("BLOODSHOT_FRAME_INTERP", "3")])?
+        assert r_ib.status is std.sys.Exit.Code { code: 0u8 }
+        assert r_ib.stderr.contains("BLOODSHOT_FRAME_INTERP")
+
+        let off_px = std.sys.Fs.read("$dir/direct_off.bgra")?
+        let on_px = std.sys.Fs.read("$dir/direct_on.bgra")?
+        let sc_px = std.sys.Fs.read("$dir/scale_75.bgra")?
+        assert off_px.len() == 128u64 * 96u64 * 4u64
+        assert on_px.len() == off_px.len() && sc_px.len() == off_px.len()
+
+        // Pure-3D direct grade/resolve matches Vulkan shutter within 1-2 code values.
+        let (dir_mae, dir_max) = bgra_mae_and_max(off_px.view_of(), on_px.view_of())
+        assert dir_max <= 2u32 && dir_mae < 0.05
+
+        // Scaled trace upscales back to native resolution with reasonable fidelity and opaque alpha.
+        let (sc_mae, _) = bgra_mae_and_max(on_px.view_of(), sc_px.view_of())
+        assert sc_mae < 12.0
+        let non_black = 0u64
+        for p in 0..(128u64 * 96u64) {
+            assert sc_px[p * 4 + 3] == 255u8
+            if sc_px[p * 4] > 20u8 || sc_px[p * 4 + 1] > 20u8 || sc_px[p * 4 + 2] > 20u8 {
+                non_black += 1
+            }
+        }
+        assert non_black > 500u64
+
+        // BLOODSHOT_FRAME_INTERP=2 forward and reverse --stills replay are byte-identical.
+        for f in 0..4 {
+            let pf = std.sys.Fs.read("$dir/interp_fwd/f$f.png")?
+            let pr = std.sys.Fs.read("$dir/interp_rev/f$f.png")?
+            assert std.bytes.eq(pf.view_of(), pr.view_of())
+        }
+    }
+}

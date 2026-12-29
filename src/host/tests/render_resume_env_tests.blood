@@ -164,6 +164,8 @@ test "bloodshot.capture: --stills --resume rejects changed renderer env override
         assert_stills_env_rejected("$root/adaptive", "BLOODSHOT_ADAPTIVE_ERROR=0", "BLOODSHOT_ADAPTIVE_ERROR=0.05", "BLOODSHOT_ADAPTIVE_ERROR")?
         assert_stills_env_rejected("$root/adaptive-zero", "", "BLOODSHOT_ADAPTIVE_ERROR=0", "BLOODSHOT_ADAPTIVE_ERROR")?
         assert_stills_env_rejected("$root/denoise", "", "BLOODSHOT_DENOISE=oidn", "BLOODSHOT_DENOISE")?
+        assert_stills_env_rejected("$root/trace-scale", "", "BLOODSHOT_TRACE_SCALE=0.75", "BLOODSHOT_TRACE_SCALE")?
+        assert_stills_env_rejected("$root/frame-interp", "", "BLOODSHOT_FRAME_INTERP=2", "BLOODSHOT_FRAME_INTERP")?
 
         // Matching override, empty-string == unset, and non-pixel operational vars all resume cleanly.
         let ok_dir = "$root/spp-change"

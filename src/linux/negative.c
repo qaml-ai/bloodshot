@@ -2,6 +2,7 @@
 // the plate's lens or the display transform. The wgpu shutter owns the OVER.
 #include "negative.h"
 #include "../gpu/color_transfer_abi.h"
+#include "plate_bgra.h"
 #include "trace/print.h"
 #include "trace/sampling.h"
 #include "rows.h"
@@ -10,9 +11,21 @@ typedef struct {
   Raster src,dst,light,tail;
   Stop aperture;
   const float *g;
+  uint8_t *bgra;
   float falloff,contrast;
   uint32_t seed;
 } Print;
+
+static inline V agx_fast(V scene, float contrast) {
+  V v = vmax(inset(scene), rgb((float)BS_AGX_LOG2_FLOOR));
+  const float inv_range = 1.f / (float)BS_AGX_LOG2_RANGE;
+  V x = clip((v3(log2f(v.x), log2f(v.y), log2f(v.z)) + (float)BS_AGX_LOG2_OFFSET) * inv_range);
+  if (contrast != 1.f) {
+    const float pivot = (float)BS_AGX_LOG2_PIVOT_NUM * inv_range;
+    x = clip((x - pivot) * contrast + pivot);
+  }
+  return plate_pow22(clip(outset(sigmoid(x))));
+}
 
 static uint32_t neg_hash(uint32_t x) {
   x ^= x >> 16; x *= 0x7feb352du;
@@ -335,6 +348,55 @@ static void develop(void *ptr,unsigned y) {
   float wy=wamp>0.f ? neg_seed_tri(f->seed,0xD1B54A35u,0x94D049BBu)*wamp : 0.f;
   float flk=neg_clamp(g[BS_CINEMA_FLICKER],0.f,BS_CINEMA_FLICKER_MAX);
   float fg=(flk>0.f && f->seed!=0u) ? fmaxf(1.f+neg_seed_tri(f->seed,0x3C6EF372u,0xBB67AE85u)*flk,.5f) : 1.f;
+  bool sep_hal=isfinite(g[BS_CINEMA_HAL_THRESHOLD]) && g[BS_CINEMA_HAL_THRESHOLD]>0.f;
+  bool simple_path = k1==0.f && wamp==0.f && g[BS_CINEMA_DIFFUSION]<=0.f && mtf<=0.f && csoft<=0.f &&
+                     g[BS_CINEMA_CA]<=0.f && g[BS_CINEMA_AMB_STRENGTH]<=0.f && !f->aperture.spread.px &&
+                     fg==1.f && ssat<=0.f && g[BS_CINEMA_AGX_OCIO]<=0.5f && stock<=0.f && pw==0.f && tl<=0.f;
+  if (simple_path) {
+    const float inv_w = 1.f / (float)p.w, inv_h = 1.f / (float)p.h;
+    const float dy = ((float)y + .5f) * inv_h - .5f;
+    const float r2_scale = 4.f / (1.f + aspect * aspect);
+    const float bloom_amt = g[BS_CINEMA_BLOOM], hal_amt = g[BS_CINEMA_HALATION];
+    const float falloff = f->falloff, contrast = f->contrast;
+    const bool has_tail = f->tail.px != NULL, has_light = !has_tail && f->light.px != NULL;
+    const float b_tail = ((float)y + .5f) * .25f - .5f;
+    const float b_light = ((float)y + .5f) * .5f - .5f;
+    const V4 *restrict src_row = p.px + (size_t)y * p.w;
+    V4 *restrict dst_row = f->bgra ? NULL : (f->dst.px + (size_t)y * p.w);
+    uint8_t *restrict bgra_row = f->bgra ? (f->bgra + 4u * (size_t)y * p.w) : NULL;
+    for (unsigned x = 0; x < p.w; ++x) {
+      V c = src_row[x].xyz;
+      if (has_tail) {
+        float a = ((float)x + .5f) * .25f - .5f;
+        V4 tail4 = field(f->tail, a, b_tail);
+        V tail = tail4.xyz;
+        c += mix(field(f->light, a, b_tail).xyz, tail, .45f) * bloom_amt;
+        if (hal_amt > 0.f) {
+          float hstain = sep_hal ? tail4.w : dot(tail, v3(.55f, .35f, .1f));
+          c += v3(1.f, .26f, .08f) * (hstain * hal_amt);
+        }
+      } else if (has_light) {
+        V4 a = field(f->light, ((float)x + .5f) * .5f - .5f, b_light);
+        c += a.xyz * bloom_amt;
+        if (hal_amt > 0.f) {
+          V red = v3(1.f, .095f, .035f);
+          if (hs > 0.f) red = mix(red, v3(1.f, .14f, .028f), hs * .55f);
+          c += red * (hal_amt * a.w);
+        }
+      }
+      V exposed = c;
+      if (falloff != 0.f) {
+        float dx = (((float)x + .5f) * inv_w - .5f) * aspect;
+        float r2 = (dx * dx + dy * dy) * r2_scale;
+        float inv_f = 1.f / (1.f + falloff * r2);
+        exposed = c * (inv_f * inv_f);
+      }
+      V view = agx_fast(exposed, contrast);
+      if (bgra_row) plate_finish_bgra(x, y, p.w, p.h, view, g, f->seed, bgra_row + 4u * x);
+      else dst_row[x] = (V4){view.x, view.y, view.z, 1.f};
+    }
+    return;
+  }
   for (unsigned x=0;x<p.w;x++) {
     float u=(x+.5f)/p.w,v=(y+.5f)/p.h,dx=(u-.5f)*aspect,dy=v-.5f;
     float r2=(dx*dx+dy*dy)*4/(1+aspect*aspect);
@@ -398,19 +460,21 @@ static void develop(void *ptr,unsigned y) {
     V exposed=c/sq(1+f->falloff*r2);
     if (fg!=1.f) exposed*=fg;
     if (ssat>0.f) exposed=neg_subtractive_dye(exposed,ssat);
-    V view=g[BS_CINEMA_AGX_OCIO]>0.5f ? agx_ocio(exposed,f->contrast) : agx(exposed,f->contrast);
+    V view=g[BS_CINEMA_AGX_OCIO]>0.5f ? agx_ocio(exposed,f->contrast) : agx_fast(exposed,f->contrast);
     if (stock>0) view=mix(view,release_print(view),stock);
     if (pw!=0.f || tl>0.f) view=neg_print_chemistry(view,pw,tl,tw);
-    f->dst.px[i]=(V4){view.x,view.y,view.z,1};
+    if (f->bgra) plate_finish_bgra(x, y, p.w, p.h, view, g, f->seed, f->bgra + 4u * i);
+    else f->dst.px[i]=(V4){view.x,view.y,view.z,1};
   }
 }
 // The last ink consumer has now read sample. Reuse it for display light;
 // leave the full shutter integral untouched for EXR and float readback.
-static const char *develop_plate(Negative *film,const float *g,bool has_print,uint32_t seed) {
+static const char *develop_plate(Negative *film,const float *g,bool has_print,uint32_t seed,uint8_t *bgra) {
   if (!film || !g || !film->sum.px || !film->sum.w || !film->sum.h || !film->sample.px ||
       film->sum.w!=film->sample.w || film->sum.h!=film->sample.h ||
       film->sum.w>(1u<<30) || film->sum.h>(1u<<30))
     return "invalid Scene3D plate";
+  plate_ensure_luts();
   Raster p=film->sum,printed={0};
   float prefix[BS_CINEMA_SLOTS];
   // The linear negative gets one dispersion, one halation and one set of spikes.
@@ -423,7 +487,7 @@ static const char *develop_plate(Negative *film,const float *g,bool has_print,ui
     if (printed.px) p=printed;
     g=prefix;
   }
-  Print f={.src=p,.dst=film->sample,.g=g,.falloff=1.f/sqrtf(1.f-fminf(BS_CINEMA_VIGNETTE_MAX,fmaxf(0.f,g[BS_CINEMA_VIGNETTE])))-1.f,
+  Print f={.src=p,.dst=film->sample,.g=g,.bgra=bgra,.falloff=1.f/sqrtf(1.f-fminf(BS_CINEMA_VIGNETTE_MAX,fmaxf(0.f,g[BS_CINEMA_VIGNETTE])))-1.f,
            .contrast=g[BS_CINEMA_CONTRAST]>0 ?
                fminf(BS_CINEMA_CONTRAST_MAX,fmaxf(BS_CINEMA_CONTRAST_MIN,g[BS_CINEMA_CONTRAST])) : 1.f,.seed=seed};
   if ((g[BS_CINEMA_BLOOM]>0 || g[BS_CINEMA_HALATION]>0) && !glow(&f)) {
@@ -444,10 +508,19 @@ static const char *develop_plate(Negative *film,const float *g,bool has_print,ui
   return NULL;
 }
 const char *bs_develop(Negative *film,const float *g,uint32_t seed) {
-  return develop_plate(film,g,false,seed);
+  return develop_plate(film,g,false,seed,NULL);
 }
 const char *bs_develop_print(Negative *film,const float *g,uint32_t seed) {
-  return develop_plate(film,g,true,seed);
+  return develop_plate(film,g,true,seed,NULL);
+}
+const char *bs_develop_bgra(Negative *film,const float *g,uint32_t seed,uint8_t *bgra) {
+  return develop_plate(film,g,true,seed,bgra);
+}
+typedef struct { V4 *px; unsigned w; } ClearWJob;
+static void clear_w_row(void *ctx, unsigned y) {
+  const ClearWJob *j = ctx;
+  V4 *row = j->px + (size_t)y * j->w;
+  for (unsigned x = 0; x < j->w; ++x) row[x].w = 0.f;
 }
 const char *bs_expose(Negative *film,unsigned w,unsigned h,unsigned flags,float weight,
                       const float *backdrop) {
@@ -466,6 +539,62 @@ const char *bs_expose(Negative *film,unsigned w,unsigned h,unsigned flags,float 
     film->sample=(Raster){p,w,h}; film->sum=(Raster){p+n,w,h};
   }
   V4 *src=film->sample.px,*dst=film->sum.px;
+  bool direct_first = (flags & 1u) && weight == 1.f && film->traced;
+  float trace_scale = 1.f;
+  static _Thread_local char scale_err[128];
+  if (film->traced && !backdrop && !plate_trace_scale(&trace_scale, scale_err, sizeof scale_err))
+    return scale_err;
+  unsigned sw = w, sh = h;
+  if (film->traced && !backdrop && trace_scale < 0.999f && w >= 32u && h >= 32u) {
+    sw = ((unsigned)lroundf((float)w * trace_scale) + 1u) & ~1u;
+    sh = ((unsigned)lroundf((float)h * trace_scale) + 1u) & ~1u;
+    if (sw < 16u) sw = 16u;
+    if (sh < 16u) sh = 16u;
+    if (sw > w) sw = w;
+    if (sh > h) sh = h;
+  }
+  bool use_scaled = film->traced && !backdrop && (sw < w || sh < h);
+  if (use_scaled) {
+    if (film->scaled.w != sw || film->scaled.h != sh) {
+      V4 *sp = realloc(film->scaled.px, (size_t)sw * sh * sizeof(V4));
+      if (!sp) return "cannot allocate scaled Scene3D plate";
+      film->scaled = (Raster){sp, sw, sh};
+    }
+    if (film->up_tmp.w != w || film->up_tmp.h != sh) {
+      V4 *tp = realloc(film->up_tmp.px, (size_t)w * sh * sizeof(V4));
+      if (!tp) return "cannot allocate upscale scratch";
+      film->up_tmp = (Raster){tp, w, sh};
+    }
+    const char *err = pt_render(&film->scene, sw, sh, NULL, (float *)film->scaled.px);
+    if (err) return err;
+    V4 *up_dst = direct_first ? dst : src;
+    plate_upscale_hdr(film->scaled.px, sw, sh, film->up_tmp.px, up_dst, w, h);
+    bool tagged = film->scene.stellar;
+    if (direct_first) {
+      film->stellar = tagged;
+      if (!tagged) { ClearWJob cj = {dst, w}; bs_rows(h, clear_w_row, &cj); }
+      return NULL;
+    }
+    if (flags & 1u) film->stellar = false;
+    film->stellar |= tagged;
+    for (size_t i = 0; i < n; i++) {
+      V4 v = src[i];
+      if (!tagged) v.w = 0;
+      dst[i] = weight * v + ((flags & 1u) ? (V4){0} : dst[i]);
+    }
+    return NULL;
+  }
+  if (direct_first) {
+    const char *err=pt_render(&film->scene,w,h,backdrop,(float *)dst);
+    if (err) return err;
+    bool tagged=film->scene.stellar;
+    film->stellar=tagged;
+    if (!tagged) {
+      ClearWJob cj = {dst, w};
+      bs_rows(h, clear_w_row, &cj);
+    }
+    return NULL;
+  }
   if (film->traced) {
     const char *err=pt_render(&film->scene,w,h,backdrop,(float *)src);
     if (err) return err;

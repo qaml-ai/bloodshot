@@ -6,7 +6,7 @@
 typedef struct {
   Scene scene;
   bool traced,active,stellar;
-  Raster sample,sum;
+  Raster sample,sum,scaled,up_tmp;
 } Negative;
 
 static inline V bs_finite_rgb(V c) {
@@ -38,4 +38,5 @@ const char *bs_expose(Negative *film,unsigned w,unsigned h,unsigned flags,float 
                       const float *backdrop);
 const char *bs_develop(Negative *film,const float *grade,uint32_t seed);
 const char *bs_develop_print(Negative *film,const float *grade,uint32_t seed);
+const char *bs_develop_bgra(Negative *film,const float *grade,uint32_t seed,uint8_t *bgra);
 #pragma GCC visibility pop
