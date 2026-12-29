@@ -1,4 +1,5 @@
 // Match the CPU's ceil-halved mips, including odd image extents.
+#include <cuda_fp16.h>
 static __device__ int wrap_texel(int i,int n,unsigned mode) {
   if ((unsigned)i<(unsigned)n) return i;
   if (mode==1) return i<0 ? 0 : n-1;
@@ -14,6 +15,16 @@ static __device__ float map_coord(float x,unsigned mode) {
 static __device__ float3 texel_mix(float3 a,float3 b,float f) {
   return a+(b-a)*f;
 }
+static __device__ float3 texel_f16(const uint2 *p,int idx) {
+  uint2 raw=p[idx];
+  float2 rg=__half22float2(*reinterpret_cast<const __half2 *>(&raw.x));
+  float2 ba=__half22float2(*reinterpret_cast<const __half2 *>(&raw.y));
+  return make_float3(rg.x,rg.y,ba.x);
+}
+static __device__ float3 texel_at(const RtImage &im,unsigned level,int idx) {
+  if (im.f16) return texel_f16(reinterpret_cast<const uint2 *>(im.level[level]),idx);
+  return xyz(reinterpret_cast<const BsCamVec4 *>(im.level[level])[idx]);
+}
 static __device__ float3 bilinear(const BsCamVec4 *p,int w,int h,unsigned mode,float2 uv) {
   float x=uv.x*w-.5f,y=uv.y*h-.5f;
   int i=(int)floorf(x),j=(int)floorf(y);
@@ -21,15 +32,24 @@ static __device__ float3 bilinear(const BsCamVec4 *p,int w,int h,unsigned mode,f
   int v=wrap_texel(j,h,mode/3)*w,b=wrap_texel(j+1,h,mode/3)*w;
   return texel_mix(texel_mix(xyz(p[v+u]),xyz(p[v+a]),x-i),texel_mix(xyz(p[b+u]),xyz(p[b+a]),x-i),y-j);
 }
+static __device__ float3 bilinear_f16(const uint2 *p,int w,int h,unsigned mode,float2 uv) {
+  float x=uv.x*w-.5f,y=uv.y*h-.5f;
+  int i=(int)floorf(x),j=(int)floorf(y);
+  int u=wrap_texel(i,w,mode%3),a=wrap_texel(i+1,w,mode%3);
+  int v=wrap_texel(j,h,mode/3)*w,b=wrap_texel(j+1,h,mode/3)*w;
+  return texel_mix(texel_mix(texel_f16(p,v+u),texel_f16(p,v+a),x-i),
+                   texel_mix(texel_f16(p,b+u),texel_f16(p,b+a),x-i),y-j);
+}
 static __device__ float3 bilinear(const RtImage &im,unsigned mode,float2 uv,unsigned level) {
   int w=(im.width+(1u<<level)-1)>>level,h=(im.height+(1u<<level)-1)>>level;
-  return bilinear(frame.texels+im.offset[level],w,h,mode,uv);
+  if (im.f16) return bilinear_f16(reinterpret_cast<const uint2 *>(im.level[level]),w,h,mode,uv);
+  return bilinear(reinterpret_cast<const BsCamVec4 *>(im.level[level]),w,h,mode,uv);
 }
 // Coverage and IES are always evaluated at level zero in linear light.
 static __device__ float map_red(unsigned binding,float2 uv) {
   const RtImage &im=frame.images[rt_image_index(binding,false)];
   unsigned mode=binding>>BS_MAP_BIND_SHIFT;
-  if (!isfinite(uv.x) || !isfinite(uv.y)) return frame.texels[im.offset[im.levels-1]].x;
+  if (!isfinite(uv.x) || !isfinite(uv.y)) return texel_at(im,im.levels-1,0).x;
   uv=make_float2(map_coord(uv.x,mode%3),map_coord(uv.y,mode/3));
   return bilinear(im,mode,uv,0).x;
 }
@@ -71,8 +91,8 @@ extern "C" __global__ void __anyhit__coverage() {
 }
 
 struct MapUV { float2 st,dx,dy; };
-static __device__ float3 map_edge(const RtDraw &o,float3 e) {
-  return xyz(o.x)*e.x+xyz(o.y)*e.y+xyz(o.z)*e.z;
+static __device__ float3 map_edge(const PoseFrame &pf,float3 e) {
+  return pf.x*e.x+pf.y*e.y+pf.z*e.z;
 }
 static __device__ float2 map_step(const MapFace &f,float x,float y,float k) {
   return make_float2(k*(f.u.x*x+f.v.x*y),-k*(f.u.y*x+f.v.y*y));
@@ -102,18 +122,18 @@ static __device__ MapUV map_footprint(const MapFace &f,float3 ab,float3 ac,float
 static __device__ __noinline__ float3 map_sample(unsigned binding,bool color,MapUV uv) {
   const RtImage &im=frame.images[rt_image_index(binding,color)];
   unsigned mode=binding>>BS_MAP_BIND_SHIFT;
-  if (im.levels==1) return xyz(frame.texels[im.offset[0]]);
+  if (im.levels==1) return texel_at(im,0,0);
   float ax=uv.dx.x*im.width,ay=uv.dx.y*im.height,bx=uv.dy.x*im.width,by=uv.dy.y*im.height;
   float xx=ax*ax+bx*bx,xy=ax*ay+bx*by,yy=ay*ay+by*by;
   float d=sqrtf((xx-yy)*(xx-yy)+4*xy*xy),large=.5f*(xx+yy+d);
   float major=sqrtf(large);
   if (!isfinite(major) || !isfinite(uv.st.x) || !isfinite(uv.st.y))
-    return xyz(frame.texels[im.offset[im.levels-1]]);
+    return texel_at(im,im.levels-1,0);
   float2 st=make_float2(map_coord(uv.st.x,mode%3),map_coord(uv.st.y,mode/3));
   if (major<=1.f) return bilinear(im,mode,st,0);
   float minor=fmaxf(fmaxf(1.f,major/16.f),sqrtf(fmaxf(0.f,.5f*(xx+yy-d))));
   float lod=log2f(minor);
-  if (lod>=im.levels-1) return xyz(frame.texels[im.offset[im.levels-1]]);
+  if (lod>=im.levels-1) return texel_at(im,im.levels-1,0);
   unsigned l=(unsigned)lod,n=(unsigned)fminf(16.f,fmaxf(1.f,ceilf(major/minor-.05f)));
   float2 axis=xx>yy ? make_float2(large-yy,xy) : make_float2(xy,large-xx);
   float norm=fmaxf(1.e-15f,sqrtf(axis.x*axis.x+axis.y*axis.y));
@@ -129,7 +149,13 @@ static __device__ __noinline__ float3 map_sample(unsigned binding,bool color,Map
   return sum/(float)n;
 }
 
-static __device__ float texture_material(RtDraw &o,Surface &s,Hit hit,float3 wo,float width,float3 forward,float time) {
+struct Shaded {
+  float3 albedo,emit;
+  float rough,metallic,coat_rough,water;
+};
+
+static __device__ float texture_material(const RtDraw &o,const PoseFrame &pf,Shaded &sh,
+                                         Surface &s,Hit hit,float3 wo,float width,float3 forward,float time) {
   const RtMaps &t=o.maps;
   unsigned span=frame.spans[4*o.mesh+1];
   if (!(t.albedo|t.normal|t.roughness|t.metal_rough|t.emission|t.metal|t.coat_rough|t.ao|t.wetness|(span&BS_SPAN_PAINT)))
@@ -137,18 +163,18 @@ static __device__ float texture_material(RtDraw &o,Surface &s,Hit hit,float3 wo,
   MapFace f=map_face(o,hit.tri,make_float2(hit.u,hit.v));
   float3 a0=vertex_at(f.a,span,time);
   float3 ab=vertex_at(f.b,span,time)-a0,ac=vertex_at(f.c,span,time)-a0;
-  float3 edge=map_edge(o,ab),other=map_edge(o,ac);
+  float3 edge=map_edge(pf,ab),other=map_edge(pf,ac);
   MapUV uv=map_footprint(f,edge,other,-wo,forward,width,t.scale);
-  if (t.albedo) o.base=vec(xyz(o.base)*map_sample(t.albedo,true,uv),o.base.w);
-  if (t.roughness) o.base.w*=map_sample(t.roughness,false,uv).x;
+  if (t.albedo) sh.albedo=sh.albedo*map_sample(t.albedo,true,uv);
+  if (t.roughness) sh.rough*=map_sample(t.roughness,false,uv).x;
   if (t.metal_rough) {
     float3 mr=map_sample(t.metal_rough,false,uv);
-    o.base.w*=mr.y;
-    o.emit.w*=mr.z;
+    sh.rough*=mr.y;
+    sh.metallic*=mr.z;
   }
-  if (t.emission) o.emit=vec(xyz(o.emit)*map_sample(t.emission,true,uv),o.emit.w);
-  if (t.metal) o.emit.w*=map_sample(t.metal,false,uv).x;
-  if (t.coat_rough) o.coat_rough=saturate(o.coat_rough*map_sample(t.coat_rough,false,uv).x);
+  if (t.emission) sh.emit=sh.emit*map_sample(t.emission,true,uv);
+  if (t.metal) sh.metallic*=map_sample(t.metal,false,uv).x;
+  if (t.coat_rough) sh.coat_rough=saturate(sh.coat_rough*map_sample(t.coat_rough,false,uv).x);
   if (span&BS_SPAN_PAINT) {
     // The paint plane follows all positions. Tint multiplies albedo,
     // while paint's roughness and metalness channels are signed deltas.
@@ -158,8 +184,9 @@ static __device__ float texture_material(RtDraw &o,Surface &s,Hit hit,float3 wo,
     tint=tint+(load3(b)-tint)*hit.u+(load3(c)-tint)*hit.v;
     float dr=a[6]+(b[6]-a[6])*hit.u+(c[6]-a[6])*hit.v;
     float dm=a[7]+(b[7]-a[7])*hit.u+(c[7]-a[7])*hit.v;
-    o.base=vec(xyz(o.base)*tint,saturate(o.base.w+dr));
-    o.emit.w=saturate(o.emit.w+dm);
+    sh.albedo=sh.albedo*tint;
+    sh.rough=saturate(sh.rough+dr);
+    sh.metallic=saturate(sh.metallic+dm);
   }
   if (t.normal) {
     float det=f.u.x*f.v.y-f.u.y*f.v.x;
@@ -171,20 +198,22 @@ static __device__ float texture_material(RtDraw &o,Surface &s,Hit hit,float3 wo,
     float len=sqrtf(dot(q,q));
     if (len>.05f && len<.999f) {
       float k=fminf(t.normal_strength,1.5f),variance=(1.f-len)/len*k*k;
-      o.base.w=sqrtf(saturate(o.base.w*o.base.w+variance));
-      o.coat_rough=sqrtf(saturate(o.coat_rough*o.coat_rough+variance));
+      sh.rough=sqrtf(saturate(sh.rough*sh.rough+variance));
+      sh.coat_rough=sqrtf(saturate(sh.coat_rough*sh.coat_rough+variance));
     }
     float3 tilted=unit(s.n+bump);
     if (dot(tilted,wo)>1.e-5f) {
       s.n=o.material.medium.w>1.f ? tilted : valid_reflection(s.g,wo,tilted);
-      s.tangent=material_tangent(o,f.a,f.b,f.c,ab,ac,s.n);
+      s.tangent=material_tangent(pf.x,pf.y,pf.z,f.a,f.b,f.c,ab,ac,s.n);
     }
   }
   if (t.wetness) {
     float water=t.water*map_sample(t.wetness,false,uv).x;
-    o.maps.water=water;
-    if (water>0.f)
-      o.base=vec(xyz(o.base)*(1.f-.6f*water),o.base.w+(.39f-o.base.w)*water);
+    sh.water=water;
+    if (water>0.f) {
+      sh.albedo=sh.albedo*(1.f-.6f*water);
+      sh.rough=sh.rough+(.39f-sh.rough)*water;
+    }
   }
   if (!t.ao) return 1.f;
   float ao=saturate(map_sample(t.ao,false,uv).x);

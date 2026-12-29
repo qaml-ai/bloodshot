@@ -357,7 +357,7 @@ static inline bool v_eq(V a, V b) { return a.x == b.x && a.y == b.y && a.z == b.
 
 static Box exact_mesh_bounds(const Bank *bank, uint32_t mesh_id) {
   const Span sp = bank->meshes[mesh_id].span;
-  if (sp.count & GroomBit) return node_box(bank->meshes[mesh_id].tree.nodes[0]);
+  if (sp.count & GroomBit) return bank->meshes[mesh_id].bounds;
   const float *vb = bank->vertices + 8ull * sp.start;
   const uint32_t *ib = bank->indices + sp.index;
   Box b = empty_box();

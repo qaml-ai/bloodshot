@@ -26,7 +26,14 @@ static RtMaps rt_maps(const Material *m) {
   return t;
 }
 
-static const char *rt_textures(const World *w,RtLaunch *launch,bool alpha_only) {
+static uint64_t rt_mix64(uint64_t h,uint64_t x) {
+  h^=x;
+  h*=0x100000001b3ull;
+  return h^(h>>33);
+}
+
+static const char *rt_textures(const World *w,RtFrame *frame,bool alpha_only) {
+  RtLaunch *launch=&frame->launch;
   launch->alpha=w->alpha;
   if (alpha_only && !w->alpha) return NULL;
   // Some bindings only need level zero. Multiple draws can refer to the
@@ -53,40 +60,28 @@ static const char *rt_textures(const World *w,RtLaunch *launch,bool alpha_only) 
   if (!count) return NULL;
   RtImage *images=calloc(count,sizeof *images);
   if (!images) return "cannot allocate OptiX texture table";
-  size_t size=0;
+  // Reference decoded host mip levels directly without flattening a multi-GB
+  // staging copy. Direct coherent GPUs read these pages in place; discrete
+  // GPUs cache a single device copy keyed by maps_key.
+  uint64_t key=0xcbf29ce484222325ull;
+  key=rt_mix64(key,w->maps->id);
+  key=rt_mix64(key,w->maps->version);
+  key=rt_mix64(key,((uint64_t)count<<1)|(uint64_t)alpha_only);
   for (unsigned i=0;i<count;i++) {
     if (!needed[i]) continue;
     const Mips *p=&w->maps->images[i/2].role[i%2];
     if (!p->levels) { free(images); return "unbound Scene3D image on OptiX"; }
-    unsigned width=p->width,height=p->height;
     RtImage *image=images+i;
-    image->width=width;
-    image->height=height;
+    image->width=p->width;
+    image->height=p->height;
     image->levels=needed[i]==Base ? 1 : p->levels;
-    for (unsigned l=0;l<image->levels;l++) {
-      image->offset[l]=size;
-      size+=(size_t)width*height;
-      width=(width+1)/2;
-      height=(height+1)/2;
-    }
-  }
-  // 4096 views of at most 15 levels and 2^26 texels each fit in size_t
-  // on the supported 64-bit Linux hosts. V and BsCamVec4 have equal stride.
-  BsCamVec4 *texels=malloc(size*sizeof *texels);
-  if (!texels) { free(images); return "cannot allocate OptiX texture atlas"; }
-  for (unsigned i=0;i<count;i++) {
-    if (!needed[i]) continue;
-    const Mips *p=&w->maps->images[i/2].role[i%2];
-    unsigned width=p->width,height=p->height;
-    for (unsigned l=0;l<images[i].levels;l++) {
-      memcpy(texels+images[i].offset[l],p->pixels[l],(size_t)width*height*sizeof *texels);
-      width=(width+1)/2;
-      height=(height+1)/2;
-    }
+    image->f16=p->f16 ? 1u : 0u;
+    key=rt_mix64(key,((uint64_t)i<<16)|((uint64_t)image->levels<<1)|(uint64_t)image->f16);
+    for (unsigned l=0;l<image->levels;l++)
+      image->level[l]=p->f16 ? (const void *)p->half_pixels[l] : (const void *)p->pixels[l];
   }
   launch->images=images;
   launch->image_count=count;
-  launch->texels=texels;
-  launch->texel_count=size;
+  frame->maps_key=key ? key : 1ull;
   return NULL;
 }

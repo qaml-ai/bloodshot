@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "../mac/err_shared.h"
 #include <png.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <zlib.h>
 
 static _Thread_local struct {
   uint8_t *data;
@@ -227,4 +229,134 @@ void bloodshot_image_close(uint64_t id) {
 uint64_t bs_linux_error(const char *s) {
   bs_err_set(error, sizeof error, s);
   return 0;
+}
+
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+              "little-endian RGBA8/BGRA8 layout");
+
+// Direct libpng RGBA8 writer for frames whose alpha is strictly 0 or 255,
+// bypassing the per-still headless ui.Window + Vulkan upload/draw/readback.
+// Translucent frames (0 < a < 255) return 2 so capture_png.blood keeps the
+// legacy headless window path and preview_png_lut rounding.
+uint64_t bloodshot_image_write_png_slice(const uint8_t *path_ptr,
+                                         uint64_t path_len,
+                                         const uint8_t *px_ptr,
+                                         uint64_t px_len, uint64_t width,
+                                         uint64_t height, uint32_t is_bgra) {
+  if (!path_ptr || path_len == 0u || path_len >= 4096u ||
+      memchr(path_ptr, 0, (size_t)path_len))
+    return 0uLL;
+  if (!px_ptr || width == 0u || height == 0u || width > 0x7FFFFFFFu ||
+      height > 0x7FFFFFFFu || is_bgra > 1u)
+    return 0uLL;
+  if (width > (uint64_t)(SIZE_MAX / 4u))
+    return 0uLL;
+  const size_t w = (size_t)width, h = (size_t)height;
+  const size_t bpr = w * 4u;
+  if (height > (uint64_t)(SIZE_MAX / bpr))
+    return 0uLL;
+  const size_t total = bpr * h;
+  if (px_len < (uint64_t)total)
+    return 0uLL;
+
+  bool dirty_zero = false, any_zero = false;
+  for (size_t i = 0u; i < total; i += 4u) {
+    uint32_t word;
+    memcpy(&word, px_ptr + i, sizeof word);
+    if (word < 0xff000000u) {
+      if (word >= 0x01000000u)
+        return 2uLL;
+      any_zero = true;
+      if (word != 0u)
+        dirty_zero = true;
+    }
+  }
+
+  char path[4096];
+  memcpy(path, path_ptr, (size_t)path_len);
+  path[path_len] = '\0';
+
+  uint8_t *row_buf = (is_bgra || dirty_zero) ? malloc(bpr) : NULL;
+  if ((is_bgra || dirty_zero) && !row_buf)
+    return bs_linux_error("out of memory encoding PNG");
+  FILE *fp = fopen(path, "wb");
+  if (!fp) {
+    free(row_buf);
+    return bs_linux_error("cannot create PNG file");
+  }
+  setvbuf(fp, NULL, _IOFBF, 65536u);
+  png_structp png =
+      png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+  png_infop info = png ? png_create_info_struct(png) : NULL;
+  if (!png || !info) {
+    if (png)
+      png_destroy_write_struct(&png, NULL);
+    fclose(fp);
+    remove(path);
+    free(row_buf);
+    return bs_linux_error("cannot initialize libpng writer");
+  }
+  if (setjmp(png_jmpbuf(png))) {
+    png_destroy_write_struct(&png, &info);
+    fclose(fp);
+    remove(path);
+    free(row_buf);
+    return bs_linux_error("libpng write failed");
+  }
+  png_init_io(png, fp);
+  png_set_IHDR(png, info, (png_uint_32)w, (png_uint_32)h, 8,
+               PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+               PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+  png_set_sRGB(png, info, PNG_sRGB_INTENT_PERCEPTUAL);
+  png_set_compression_level(png, 1);
+  png_set_compression_strategy(png, Z_RLE);
+  png_set_filter(png, 0, PNG_FILTER_SUB);
+  png_write_info(png, info);
+
+  for (size_t y = 0u; y < h; y++) {
+    const uint8_t *src = px_ptr + y * bpr;
+    if (!row_buf) {
+      png_write_row(png, (png_const_bytep)src);
+    } else if (is_bgra && !any_zero) {
+      for (size_t i = 0u; i < bpr; i += 4u) {
+        row_buf[i + 0u] = src[i + 2u];
+        row_buf[i + 1u] = src[i + 1u];
+        row_buf[i + 2u] = src[i + 0u];
+        row_buf[i + 3u] = 255u;
+      }
+      png_write_row(png, row_buf);
+    } else if (is_bgra) {
+      for (size_t i = 0u; i < bpr; i += 4u) {
+        uint8_t a = src[i + 3u];
+        if (a == 0u) {
+          row_buf[i + 0u] = 0u;
+          row_buf[i + 1u] = 0u;
+          row_buf[i + 2u] = 0u;
+          row_buf[i + 3u] = 0u;
+        } else {
+          row_buf[i + 0u] = src[i + 2u];
+          row_buf[i + 1u] = src[i + 1u];
+          row_buf[i + 2u] = src[i + 0u];
+          row_buf[i + 3u] = 255u;
+        }
+      }
+      png_write_row(png, row_buf);
+    } else {
+      for (size_t i = 0u; i < bpr; i += 4u) {
+        uint32_t word;
+        memcpy(&word, src + i, sizeof word);
+        uint32_t out = word >= 0xff000000u ? word : 0u;
+        memcpy(row_buf + i, &out, sizeof out);
+      }
+      png_write_row(png, row_buf);
+    }
+  }
+  png_write_end(png, NULL);
+  png_destroy_write_struct(&png, &info);
+  free(row_buf);
+  if (fclose(fp) != 0) {
+    remove(path);
+    return bs_linux_error("failed closing PNG file");
+  }
+  return 1uLL;
 }

@@ -15,16 +15,17 @@ struct Portal {
   float width,height,x,y,z,warp;
 };
 static __device__ bool portal(const RtDraw &o,float3 p,Portal &l) {
-  float3 x=xyz(o.x),y=xyz(o.y),d=xyz(o.origin)-p;
-  float w2=dot(x,x),h2=dot(y,y),r2=.25f*fmaxf(w2,h2),z=fabsf(dot(xyz(o.z),d));
-  if (z*z>=r2 || fabsf(dot(x,y))>1.e-5f*o.area || !(w2>0 && h2>0)) return false;
-  float w=sqrtf(w2),h=sqrtf(h2);
-  float3 u=x/w,v=y/h;
+  float r2=o.portal_r2;
+  if (!(r2>0.f)) return false;
+  float3 d=xyz(o.origin)-p;
+  float z=fabsf(dot(xyz(o.z),d));
+  if (z*z>=r2) return false;
+  float3 u=xyz(o.x)*o.portal_inv_w,v=xyz(o.y)*o.portal_inv_h;
   float a=dot(u,d),b=dot(v,d);
-  float dx=fmaxf(0.f,fabsf(a)-.5f*w),dy=fmaxf(0.f,fabsf(b)-.5f*h);
+  float dx=fmaxf(0.f,fabsf(a)-.5f*o.portal_w),dy=fmaxf(0.f,fabsf(b)-.5f*o.portal_h);
   float d2=z*z+dx*dx+dy*dy;
   if (d2>=r2) return false;
-  l={u,v,w,h,a,b,z,fminf(1.f,1.5f*(1.f-d2/r2))};
+  l={u,v,o.portal_w,o.portal_h,a,b,z,fminf(1.f,1.5f*(1.f-d2/r2))};
   return true;
 }
 static __device__ float strip_x(const Portal &l) {
@@ -99,9 +100,7 @@ static __device__ bool linear_sky() {
   return source>0.f && source!=floorf(source);
 }
 static __device__ float3 cell(unsigned i,float &pdf,float u,float v) {
-  unsigned y=i/frame.sky_width;
-  float area=4*PI*sinf(PI*(y+.5f)/frame.sky_height)*sinf(.5f*PI/frame.sky_height)/frame.sky_width;
-  pdf=frame.sky_pick*(frame.cdf[i+1]-frame.cdf[i])/area;
+  pdf=frame.sky_pick*frame.sky_pdf[i];
   // Bilinear RGBE uses repeat in longitude and clamp in latitude. The
   // selection probability is still that of the original discrete cell.
   if (linear_sky())
@@ -120,14 +119,16 @@ static __device__ float3 escaped(float3 dir,float pdf,unsigned pixel,bool first,
   float3 sky=plate ? xyz(frame.backdrop[pixel]) : terminal ? rgb(0)
              : xyz(c.sky)+xyz(c.dome)*powf(saturate(dir.y),c.dome.w);
   record_group(groups,0,sky*weight);
-  for (unsigned j=0;j<frame.lights;j++) {
-    const RtDraw &o=frame.draws[frame.draws[j].light];
-    float k=o.cone.x;
-    if (o.kind!=BS_DRAW_DIRECTIONAL || k>=1 || -dot(dir,xyz(o.z))<k) continue;
-    float p=(1-frame.sky_pick)*o.pmf/(2*PI*(1-k));
-    float3 sun=xyz(o.emit)*((pdf>0 ? mis(pdf,p) : 1.f)/(PI*(1-k)*(1+k)));
-    record_group(groups,o.group,weight*sun);
-    sky=sky+sun;
+  if (frame.finite_suns) {
+    for (unsigned j=0;j<frame.lights;j++) {
+      const RtDraw &o=frame.draws[frame.draws[j].light];
+      float k=o.cone.x;
+      if (o.kind!=BS_DRAW_DIRECTIONAL || k>=1 || -dot(dir,xyz(o.z))<k) continue;
+      float p=(1-frame.sky_pick)*o.pmf/(2*PI*(1-k));
+      float3 sun=xyz(o.emit)*((pdf>0 ? mis(pdf,p) : 1.f)/(PI*(1-k)*(1+k)));
+      record_group(groups,o.group,weight*sun);
+      sky=sky+sun;
+    }
   }
   if (plate || !frame.sky) return sky;
   float u=.5f+(c.env.z-atan2f(dir.x,dir.z))/(2*PI);
@@ -143,18 +144,25 @@ static __device__ float3 escaped(float3 dir,float pdf,unsigned pixel,bool first,
   return sky+hdri;
 }
 static __device__ float3 dome(float a,float b,float3 &dir,float &pdf) {
-  unsigned i=0,end=frame.sky_width*frame.sky_height;
+  unsigned y=0,yend=frame.sky_height;
+  while (y+1<yend) {
+    unsigned mid=(y+yend)>>1;
+    if (frame.row_cdf[mid]<=a) y=mid; else yend=mid;
+  }
+  unsigned base=y*frame.sky_width,i=base,end=base+frame.sky_width;
   while (i+1<end) {
-    unsigned mid=i+(end-i)/2;
+    unsigned mid=(i+end)>>1;
     if (frame.cdf[mid]<=a) i=mid; else end=mid;
   }
   double span=frame.cdf[i+1]-frame.cdf[i];
-  float u=span>0 ? saturate((a-frame.cdf[i])/span) : 0;
-  unsigned x=i%frame.sky_width,y=i/frame.sky_width;
+  float u=span>0 ? saturate((float)((a-frame.cdf[i])/span)) : 0.f;
+  unsigned x=i-base;
   float phi=2*PI*(.5f-(x+u)/frame.sky_width)+frame.camera.env.z;
-  float mu=cosf(PI*y/frame.sky_height)*(1-b)+cosf(PI*(y+1)/frame.sky_height)*b;
+  float mu=frame.row_cos[y]*(1-b)+frame.row_cos[y+1]*b;
   float r=sqrtf(saturate(1-mu*mu));
-  dir=make_float3(r*sinf(phi),mu,r*cosf(phi));
+  float sp,cp;
+  sincosf(phi,&sp,&cp);
+  dir=make_float3(r*sp,mu,r*cp);
   return cell(i,pdf,(x+u)/frame.sky_width,linear_sky() ? acosf(fminf(1.f,fmaxf(-1.f,mu)))/PI : 0.f);
 }
 // A finite point samples the subtended spherical cap from outside, or
@@ -192,6 +200,7 @@ static __device__ float3 point_light(const RtDraw &o,float3 p,float a,float v,fl
   }
   return xyz(o.emit)*(beam/(d2+o.cone.z))*gain;
 }
+template<bool rigid>
 static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net,unsigned key,
                                  bool last,float3 &diffuse,unsigned &group,unsigned coverage,float time) {
   float a=net.draw(key+5),v=net.draw(key+6),pick=net.draw(key+7);
@@ -241,7 +250,7 @@ static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net
       specular=o.specular;
     }
   }
-  if (!(pdf>0) || dot(wi,s.g)<=0 || dot(wi,s.n)<=0 || !visible(s.p,wi,end,coverage,time))
+  if (!(pdf>0) || dot(wi,s.g)<=0 || dot(wi,s.n)<=0 || !visible<rigid>(s.p,wi,end,coverage,time))
     return rgb(0);
   float other;
   float3 response=evaluate(b,s.n,wo,wi,&other,&diffuse);

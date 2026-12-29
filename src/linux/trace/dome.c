@@ -1,5 +1,7 @@
 // Same studio and daylight emitters as pathtrace_environment_mac.m.
 #include "maps.h"
+#include <stdatomic.h>
+static _Atomic uint64_t g_next_dome_id;
 
 // Smooth barn doors on an angular interval. The broad diffuser, dark ribs and
 // narrow luminous seams have distinct angular scales even at the closest focus.
@@ -61,8 +63,10 @@ static V day_sky(float az, float el) {
 static float cell_area(unsigned w,unsigned h,unsigned row) {
   return 4*PI*sinf(PI*(row+.5f)/h)*sinf(PI*.5f/h)/w;
 }
-// Trailing per-row tables share the cdf allocation (freed with dome.cdf in maps.c):
-//   double row_cdf[ny + 1], float row_area[ny], float row_cos[ny + 1].
+// Trailing per-row and per-cell tables share the cdf allocation (freed with
+// dome.cdf in maps.c):
+//   double row_cdf[ny + 1], float row_area[ny], float row_cos[ny + 1],
+//   float cell_pdf[nx * ny].
 static inline const double *dome_row_cdf(const Dome *d) {
   return d->cdf+(size_t)d->width*d->height+1;
 }
@@ -90,7 +94,7 @@ const char *pt_dome(World *w) {
     unsigned nx=r ? r[0] : 1024, ny=r ? r[1] : 512;
     if (!nx || nx>16384) return "expected Scene3D RGBE environment";
     unsigned count=nx*ny;
-    size_t tail_d=(size_t)ny+1,tail_f=2*(size_t)ny+1;
+    size_t tail_d=(size_t)ny+1,tail_f=2*(size_t)ny+1+(size_t)count;
     V *pixels=malloc((size_t)count*sizeof(V));
     double *cdf=malloc(((size_t)count+1+tail_d)*sizeof(double)+tail_f*sizeof(float));
     if (!pixels || !cdf) {
@@ -101,6 +105,7 @@ const char *pt_dome(World *w) {
     double *row_cdf=cdf+(size_t)count+1;
     float *row_area=(float *)(row_cdf+tail_d);
     float *row_cos=row_area+ny;
+    float *cell_pdf=row_cos+ny+1;
     double total=0;
     cdf[0]=0;
     for (unsigned y=0;y<ny;y++) {
@@ -122,8 +127,16 @@ const char *pt_dome(World *w) {
         cdf[i]/=total;
     for (unsigned y=0;y<=ny;y++)
       row_cdf[y]=cdf[(size_t)y*nx];
+    for (unsigned y=0;y<ny;y++) {
+      double inv_area=1.0/(double)row_area[y];
+      for (unsigned x=0;x<nx;x++) {
+        unsigned i=y*nx+x;
+        cell_pdf[i]=(float)((cdf[i+1]-cdf[i])*inv_area);
+      }
+    }
     free(sky->pixels); free(sky->cdf);
-    *sky=(Dome){mode,nx,ny,pixels,cdf};
+    uint64_t did=atomic_fetch_add_explicit(&g_next_dome_id,1,memory_order_relaxed)+1;
+    *sky=(Dome){mode,nx,ny,did,pixels,cdf,row_cdf,row_cos,cell_pdf};
   }
   if (c[BS_CAM_HDRI_STRENGTH]>0 && sky->cdf[sky->width*sky->height]>0) {
     w->dome=sky;

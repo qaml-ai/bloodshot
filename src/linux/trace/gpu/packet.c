@@ -115,6 +115,8 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
   if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
+  const char *berr=pt_ensure_bvh((World *)w);
+  if (berr) return berr;
   *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8};
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
@@ -289,12 +291,18 @@ static const char *atlas(Compute *g,TraceBuffers *b,const World *w,const Layout 
     unsigned y=p ? p->height : sky ? sky->height : 0;
     unsigned levels=p ? p->levels : sky!=NULL;
     for (unsigned k=0;k<levels;k++) {
-      const V *in=p ? p->pixels[k] : sky->pixels;
+      const V *in=(p && !p->f16) ? p->pixels[k] : (!p ? sky->pixels : NULL);
+      const PtHalf4 *inh=(p && p->f16) ? p->half_pixels[k] : NULL;
       size_t i=0;
       while (i<x*y) {
         size_t n=window-filled;
         if (n>x*y-i) n=x*y-i;
-        if (p) {
+        if (inh) {
+          for (size_t q=0;q<n;q++) {
+            V c=pt_half4_load(inh[i+q]);
+            buf[filled+q]=(V4){c.x,c.y,c.z,0};
+          }
+        } else if (p) {
           for (size_t q=0;q<n;q++)
             buf[filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,0};
         } else {

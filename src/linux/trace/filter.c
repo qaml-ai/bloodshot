@@ -94,11 +94,12 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
   float clum=lum(center.xyz),cw=hi(0,center.w);
   float gclum=dual ? lum(gcenter.xyz) : 0,gcw=dual ? hi(0,gcenter.w) : 0;
   float cscale=edge ? 1 : hi(.01f,lum(g.tint));
+  float cscale2=cscale*cscale;
   bool gloss_cap=no_hist && g.rough<0;
   float cap_reach=gloss_cap ? .08f+2*clum+sqrtf(cw) : 0;
   float gcap_reach=dual && gloss_cap ? .08f+2*gclum+sqrtf(gcw) : 0;
   float ring_v0=ring ? sq(.16f+.18f*clum) : 0;
-  float phi_n2=sq(c[BS_CAM_PHI_N]),phi_z_step=c[BS_CAM_PHI_Z]*step;
+  float inv_phi_n2=1.f/sq(c[BS_CAM_PHI_N]),phi_z_step=c[BS_CAM_PHI_Z]*step;
   bool lobe_ok=!edge && !(e->control&Wide) && g.rough>=0 && g.rough<.5f;
   float slope=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(c[BS_CAM_TAN_HALF_FOV]+c[BS_CAM_CLOSE_TAN_HALF_FOV]) : c[BS_CAM_TAN_HALF_FOV];
   float d2_unit=lobe_ok ? sq(step*2*slope*g.z/height) : 0;
@@ -154,7 +155,7 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
         }
         V dn=g.normal-h.normal,da=g.tint-h.tint;
         float dz=fabsf(g.z-h.z)/hi(.0001f,phi_z_step*lo(g.z,h.z));
-        k*=exp2f(-dot(dn,dn)/phi_n2-dz-5*dot(da,da)-3*fabsf(g.rough-h.rough));
+        k*=exp2f(-dot(dn,dn)*inv_phi_n2-dz-5*dot(da,da)-3*fabsf(g.rough-h.rough));
         value/=vmax(h.tint,rgb(1.e-4f));
       }
       if (finite3(tap.xyz) && isfinite(tap.w)) {
@@ -171,14 +172,14 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
         } else {
           float noise=sqrtf(hi(0,tap.w)+cw);
           V dv=value-ref;
-          float contrast=sqrtf(dot(dv,dv)*(1.f/3.f))*cscale;
+          float contrast2=dot(dv,dv)*(1.f/3.f)*cscale2;
           float guide=hi(0,.5f*(clum+lum(tap.xyz)));
           float reach=.012f+.08f*guide+2.35f*noise;
           if (edge) reach+=.18f;
           // A hot, noisy neighbour must not open its own gate into the
           // dark side of a caustic. Bound it from the centre alone.
           else if (!dual && gloss_cap) reach=lo(reach,cap_reach);
-          kd*=1/(1+sq(contrast/reach));
+          kd*=1.f/(1.f+contrast2/(reach*reach));
         }
         // Weight solely by the geometric/spatial kernel and symmetric range stop.
         // Dividing taps by unfiltered 1 / (1 + k * sqrt(tap.w)) correlates with
@@ -196,11 +197,11 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
         if (finite3(gtap.xyz) && isfinite(gtap.w)) {
           float gnoise=sqrtf(hi(0,gtap.w)+gcw);
           V gdv=gtap.xyz-gcenter.xyz;
-          float gcontrast=sqrtf(dot(gdv,gdv)*(1.f/3.f));
+          float gcontrast2=dot(gdv,gdv)*(1.f/3.f);
           float gguide=hi(0,.5f*(gclum+lum(gtap.xyz)));
           float greach=.012f+.08f*gguide+2.35f*gnoise;
           if (gloss_cap) greach=lo(greach,gcap_reach);
-          float kg=(k*lobe_w)/(1+sq(gcontrast/greach));
+          float kg=(k*lobe_w)/(1.f+gcontrast2/(greach*greach));
           if (kg>0) {
             if (p==q) gself=kg;
             gsum+=gtap.xyz*kg;

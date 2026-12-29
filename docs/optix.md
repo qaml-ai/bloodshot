@@ -29,8 +29,9 @@ BLOODSHOT_GPU_INFO=1 BLOODSHOT_TRACE=optix ./target/celadon --stills target/opti
 ```
 
 Override `OPTIX_ROOT` (directory containing `include/optix.h`), `CUDA_HOME`
-(default `/usr/local/cuda`) or `BLOOD_CC` (Clang with C23 `#embed`) as needed.
-Rebuild the module after changing its sources or shared ABI. It embeds PTX,
+(default `/usr/local/cuda`), `OPTIX_ARCH` (default `compute_89`) or `BLOOD_CC`
+(Clang with C23 `#embed`) as needed. Rebuild the module after changing its
+sources or shared ABI. It embeds OptiX-IR and the CUDA à-trous filter PTX,
 so the runtime only needs the module and driver in addition to the usual film
 dependencies. The loader resolves the absolute path once per process, or
 searches the system library path for `libbloodshot_optix.so` if unset.
@@ -71,13 +72,20 @@ change to the film.
   many short paths. See [the dispatch conditions](../src/linux/trace/optix/backend.c).
 * Both routes support guide, diffuse/specular, matte, sky, transmittance,
   volume and eight light-group EXRs via `BLOODSHOT_AOV_DIR` and
-  `BLOODSHOT_AOV`. The spatial filter, grading, photon pass, probe bake,
-  direct-light seed pass and other auxiliary processing stay on the host.
-  The shutter still uses the Linux Vulkan canvas. The renderer keeps
-  pipelines and the most recent scene resident across frames. Celadon
-  uses a fixed sample key, so use separate AOV directories when retaining
-  multiple exposures with the same key. See the
-  [GB10 performance report](optix-performance.md) for timings and profiling.
+  `BLOODSHOT_AOV`. Full-frame spatial à-trous filtering runs in CUDA on the
+  OptiX trace stream (matching the CPU filter and preserving bit-exact beauty
+  when pre-filter AOVs are enabled); set `BLOODSHOT_OPTIX_GPU_FILTER=0` to
+  force host filtering. On hardware supporting Shader Execution Reordering
+  (Ada/Blackwell), indirect bounces reorder via `optixTraverse`/`optixReorder`
+  (`BLOODSHOT_OPTIX_SER=0|1|2`, default `2` for bounce depth ≥ 1). Grading,
+  photon passes, probe bakes, direct-light seed passes and other auxiliary
+  processing stay on the host. The shutter still uses the Linux Vulkan canvas.
+  The renderer keeps pipelines, compacted static triangle BLASes, textures,
+  environments and the most recent scene resident across frames (with zero-copy
+  coherent access on integrated GB10). Celadon uses a fixed sample key, so use
+  separate AOV directories when retaining multiple exposures with the same key.
+  See the [GB10 performance report](optix-performance.md) for timings and
+  profiling.
 
 ### Reproducibility and limits
 

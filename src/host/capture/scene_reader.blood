@@ -12,6 +12,7 @@ pub linear struct SceneReader {
     priv spec: CanvasSpec
     priv window: CaptureShell
     priv eval: EvalHarness
+    priv probe: AdaptiveProbe
     priv post: PostScratch
 }
 
@@ -22,12 +23,13 @@ pub fn SceneReader.open<Rig: Painter>(scene: Scene<Rig>, spec: CanvasSpec) -> Sc
     SceneReader {
         spec, window: move window
         eval: EvalHarness.for_spec(scene.tl, spec)
+        probe: AdaptiveProbe.new(scene.tl, spec)
         post: PostScratch.new()
     }
 }
 
 pub fn SceneReader.close(move reader: SceneReader) needs { ui.WindowHost, Host } {
-    let SceneReader { window, spec: _, eval: _, post: _ } = move reader
+    let SceneReader { window, spec: _, eval: _, probe: _, post: _ } = move reader
     window.close()
 }
 
@@ -63,8 +65,18 @@ pub fn SceneReader.read_view<Rig: Painter>(
         fail err(ErrorKind.Host, "scene reader needs ${spec.frame_bytes()} bytes, got ${dst.len}")
     }
     let samples = if blur_needs_probe(blur, spec) {
-        let probe = AdaptiveProbe.new(scene.tl, spec)
-        resolve_frame_samples_host(scene, spec, blur, frame, total, reader.window.window, mut probe)
+        // The caller may mutate scene.rig between reads; keep scratch buffers
+        // allocated while clearing the frame-keyed displacement cache.
+        reader.probe.cache_valid = [false; 4]
+        for slot in mut reader.probe.stage.probe_slots {
+            slot.valid = false
+            slot.t_ns = 0u64
+            slot.used = 0u64
+            slot.runs.clear()
+        }
+        reader.probe.stage.probe_clock = 0u64
+        reader.probe.stage.auto_glide_anchor_ns = .None
+        resolve_frame_samples_host(scene, spec, blur, frame, total, reader.window.window, mut reader.probe)
     } else {
         match blur.mode {
             .Fixed { samples } => samples

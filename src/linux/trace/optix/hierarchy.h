@@ -18,7 +18,8 @@ static bool triangle_mesh(Request *r,const uint32_t *span,const RtLaunch *d,
     .indexFormat=OPTIX_INDICES_FORMAT_UNSIGNED_INT3,.numIndexTriplets=span[3]/3,
     .flags=&flags,.numSbtRecords=1
   }};
-  return build(r,&triangles,keys,gas);
+  bool compact=keys==1 && span[3]>=300;
+  return build(r,&triangles,keys,compact,gas);
 }
 
 static bool moving_instance(Request *r,const RtInstance *o,OptixInstance *instance) {
@@ -79,7 +80,7 @@ static bool cloud_mesh(Request *r,const RtInstance *o,CUdeviceptr boxes,OptixIns
     .flags=&flags,.primitiveIndexOffset=o->first_sphere
   }};
   instance->sbtOffset=1;
-  return build(r,&cloud,1,&instance->traversableHandle);
+  return build(r,&cloud,1,false,&instance->traversableHandle);
 }
 
 static bool instance_tree(Request *r,const OptixInstance *instances,unsigned count,uint64_t *tree) {
@@ -88,7 +89,7 @@ static bool instance_tree(Request *r,const OptixInstance *instances,unsigned cou
   OptixBuildInput top={.type=OPTIX_BUILD_INPUT_TYPE_INSTANCES,
     .instanceArray={.instances=array,.numInstances=count}};
   OptixTraversableHandle ias;
-  if (!build(r,&top,1,&ias)) return false;
+  if (!build(r,&top,1,false,&ias)) return false;
   *tree=ias;
   return true;
 }
@@ -152,11 +153,9 @@ static bool hierarchy(Request *r,const RtFrame *f,RtLaunch *d) {
   const RtLaunch *h=&f->launch;
   size_t nv=4ull*f->nv,ni=4ull*f->ni,ns=4ull*f->ns;
   size_t spheres=h->sphere_count*sizeof(RtSphere),motion=h->motion_count*sizeof(RtMatrix);
-  bool model=s->meshes && matches(s->vertices,h->vertices,nv) &&
-      matches(s->indices,h->indices,ni) && matches(s->spans,h->spans,ns);
+  bool model=s->meshes && f->bank_version!=0 && s->bank_id==f->bank_id &&
+      s->bank_version==f->bank_version && s->nv==f->nv && s->ni==f->ni && s->ns==f->ns;
   if (!model) {
-    if (!save(&s->vertices,h->vertices,nv) || !save(&s->indices,h->indices,ni) ||
-        !save(&s->spans,h->spans,ns)) goto fail;
     free(s->meshes);
     s->meshes=calloc(f->ns/4,sizeof *s->meshes);
     if (!s->meshes) goto fail;
@@ -169,6 +168,11 @@ static bool hierarchy(Request *r,const RtFrame *f,RtLaunch *d) {
     s->triangles=(const uint32_t *)ptr;
     if (!upload(r,&ptr,h->spans,ns)) return false;
     s->ranges=(const uint32_t *)ptr;
+    s->bank_id=f->bank_id;
+    s->bank_version=f->bank_version;
+    s->nv=f->nv;
+    s->ni=f->ni;
+    s->ns=f->ns;
   }
   d->vertices=s->positions;
   d->indices=s->triangles;
@@ -198,6 +202,10 @@ static bool hierarchy(Request *r,const RtFrame *f,RtLaunch *d) {
   trim(&s->model);
   trim(&s->placement);
   CUDA(cuEventRecord(gpu.ready,gpu.build));
+  if (s->scratch.size>(4u<<20)) {
+    CUDA(cuStreamSynchronize(gpu.build));
+    drop_alloc(&s->scratch);
+  }
   return true;
 fail:
   snprintf(r->message,r->capacity,"cannot retain OptiX geometry");

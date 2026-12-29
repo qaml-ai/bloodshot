@@ -100,7 +100,8 @@ typedef struct {
   const float *backdrop;
   V4 *output;
   V4 *glossy;
-  bool has_glossy;
+  V4 *filter_tmp;
+  bool has_glossy,allow_gpu_filter,filtered;
   Guide *guide;
   PtMedia *media;
   V *matte;
@@ -174,6 +175,7 @@ const char *pt_transport(Exposure *e,PtQueue *queue,void *context);
 void pt_pixel(Exposure *e,unsigned x,unsigned y);
 #ifdef __linux__
 const char *pt_optix(Exposure *e,bool force,bool *active);
+bool pt_optix_filter_plate(Exposure *e,V4 *tmp);
 #endif
 Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);

@@ -194,6 +194,8 @@ const char *pt_shafts(Exposure *e) {
   for (unsigned j=0;j<w->light_count;j++)
     active|=w->objects[w->lights[j]].m.lamp.x>0;
   if (!active) return NULL;
+  const char *berr=pt_ensure_bvh((World *)w);
+  if (berr) return berr;
   Fog fog={.e=e,.lens=pt_lens(w,.5f),.w=(e->width+1)/2,.h=(e->height+1)/2};
   fog.vx0=e->roi_x/2; fog.vy0=e->roi_y/2;
   fog.vx1=(e->roi_x+e->roi_w+1)/2; if (fog.vx1>fog.w) fog.vx1=fog.w;

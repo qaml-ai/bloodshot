@@ -4,6 +4,8 @@
 // precision through the whole pyramid.
 #include "maps.h"
 #include "../../gpu/pathtrace_map_abi.h"
+#include <stdatomic.h>
+static _Atomic uint64_t g_next_maps_id;
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +23,7 @@
 static void drop(Mips *p) {
   for (unsigned j=0;j<p->levels;j++) {
     free(p->pixels[j]);
+    free(p->half_pixels[j]);
     free(p->alpha[j]);
   }
   *p=(Mips){0};
@@ -100,6 +103,7 @@ const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
     }
   }
   m->n=n;
+  m->id=atomic_fetch_add_explicit(&g_next_maps_id,1,memory_order_relaxed)+1;
   m->version=old ? old->version+1 : 1;
   dispose(old);
   *slot=m;
@@ -277,27 +281,38 @@ static void reduce1(const float *src,float *dst,unsigned w,unsigned h) {
     }
   }
 }
+static inline V restrict_x_f16(const PtHalf4 *row,unsigned x,unsigned w) {
+  const PtHalf4 *p=row+2*x;
+  V result=pt_half4_load(*p);
+  if ((w&1) && x) result+=(pt_half4_load(p[-1])-result)*((float)x/w);
+  if (2*x+1<w) result+=(pt_half4_load(p[1])-result)*((w&1) ? (float)(w/2-x)/w : .5f);
+  return result;
+}
+static void reduce_f16(const PtHalf4 *src,PtHalf4 *dst,unsigned w,unsigned h) {
+  unsigned nw=(w+1)/2,nh=(h+1)/2;
+  if (!(w&1) && !(h&1)) {
+    for (unsigned y=0;y<nh;y++)
+      for (unsigned x=0;x<nw;x++) {
+        const PtHalf4 *p=src+2*y*w+2*x;
+        V avg=.25f*((pt_half4_load(p[0])+pt_half4_load(p[1]))+
+                    (pt_half4_load(p[w])+pt_half4_load(p[w+1])));
+        dst[y*nw+x]=pt_half4_store(avg);
+      }
+    return;
+  }
+  for (unsigned y=0;y<nh;y++) {
+    const PtHalf4 *row=src+2*y*w;
+    float before=(h&1) ? (float)y/h : 0,after=(h&1) ? (float)(h/2-y)/h : .5f;
+    for (unsigned x=0;x<nw;x++) {
+      V a=restrict_x_f16(row,x,w),q=a;
+      if (before) q+=before*(restrict_x_f16(row-w,x,w)-a);
+      if (after) q+=after*(restrict_x_f16(row+w,x,w)-a);
+      dst[y*nw+x]=pt_half4_store(q);
+    }
+  }
+}
 static inline bool f16_invalid(uint16_t h) {
   return (h&0x7c00u)==0x7c00u || ((h&0x8000u) && (h&0x7fffu));
-}
-static float f16_to_f32(uint16_t h) {
-  uint32_t sign=((uint32_t)h&0x8000u)<<16;
-  uint32_t exp=(h>>10)&0x1fu, frac=h&0x03ffu, bits;
-  if (!exp) {
-    if (!frac) bits=sign;
-    else {
-      int32_t e=113;
-      while (!(frac&0x0400u)) { frac<<=1; e--; }
-      bits=sign|((uint32_t)e<<23)|((frac&0x03ffu)<<13);
-    }
-  } else if (exp==0x1fu) {
-    bits=sign|0x7f800000u|(frac<<13);
-  } else {
-    bits=sign|((exp+(127u-15u))<<23)|(frac<<13);
-  }
-  float out;
-  memcpy(&out,&bits,sizeof out);
-  return out;
 }
 static const char *bind(Maps *m,float ref,bool color,bool current) {
   if (!ref) return NULL;
@@ -322,10 +337,14 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
     src=decoded=decode_view((const uint8_t *)src,h,&w,&h);
     if (!src) return "cannot decode Scene3D embedded PNG/JPEG";
   }
-  Mips p={.width=w,.height=h,.levels=1};
+  bool use_f16=!norm16 && !slope && !r16;
+  Mips p={.width=w,.height=h,.levels=1,.f16=use_f16};
   size_t count=(size_t)w*h;
-  p.pixels[0]=malloc(sizeof(V)*count);
-  if (!p.pixels[0]) { free(decoded); return "Scene3D image allocation failed"; }
+  if (use_f16) p.half_pixels[0]=malloc(sizeof(PtHalf4)*count);
+  else p.pixels[0]=malloc(sizeof(V)*count);
+  if ((use_f16 && !p.half_pixels[0]) || (!use_f16 && !p.pixels[0])) {
+    free(decoded); return "Scene3D image allocation failed";
+  }
   bool has_alpha=false;
   if (norm16) {
     for (size_t j=0;j<count;j++) {
@@ -343,16 +362,16 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
       uint32_t a=src[2*j], b=src[2*j+1];
       uint16_t c0=a&65535u, c1=a>>16, c2=b&65535u, c3=b>>16;
       if (f16_invalid(c0) || f16_invalid(c1) || f16_invalid(c2) || f16_invalid(c3)) {
-        free(p.pixels[0]);
+        free(p.half_pixels[0]);
         return "invalid Scene3D RGBA16F texel";
       }
-      p.pixels[0][j]=v3(f16_to_f32(c0),f16_to_f32(c1),f16_to_f32(c2));
+      p.half_pixels[0][j]=(PtHalf4){c0,c1,c2,0u};
       has_alpha|=c3!=0x3c00u;
     }
     if (has_alpha) {
       p.alpha[0]=malloc(sizeof(float)*count);
       if (!p.alpha[0]) { drop(&p); return "Scene3D image allocation failed"; }
-      for (size_t j=0;j<count;j++) p.alpha[0][j]=f16_to_f32(src[2*j+1]>>16);
+      for (size_t j=0;j<count;j++) p.alpha[0][j]=pt_f16_to_f32(src[2*j+1]>>16);
     }
   } else if (r16) {
     for (size_t j=0;j<count;j++) {
@@ -366,12 +385,12 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
       p.pixels[0][j]=v3((a&65535u)/65535.f,(a>>16)/65535.f,1);
     }
   } else {
-    float table[256];
+    uint16_t table[256];
     for (unsigned i=0;i<256;i++)
-      table[i]=color ? srgb_decode(i/255.f) : i/255.f;
+      table[i]=pt_f32_to_f16(color ? srgb_decode(i/255.f) : i/255.f);
     for (size_t j=0;j<count;j++) {
       uint32_t a=src[j];
-      p.pixels[0][j]=v3(table[a&255u],table[(a>>8)&255u],table[(a>>16)&255u]);
+      p.half_pixels[0][j]=(PtHalf4){table[a&255u],table[(a>>8)&255u],table[(a>>16)&255u],0u};
       has_alpha|=(a>>24)!=255u;
     }
     if (has_alpha) {
@@ -384,16 +403,23 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
   free(decoded);
   while (w>1 || h>1) {
     unsigned nw=(w+1)/2,nh=(h+1)/2;
-    V *from=p.pixels[p.levels-1],*to=malloc(sizeof(V)*nw*nh);
-    if (!to) { drop(&p); return "Scene3D mip allocation failed"; }
     if (p.alpha[0]) {
       float *ato=malloc(sizeof(float)*nw*nh);
-      if (!ato) { free(to); drop(&p); return "Scene3D mip allocation failed"; }
+      if (!ato) { drop(&p); return "Scene3D mip allocation failed"; }
       reduce1(p.alpha[p.levels-1],ato,w,h);
       p.alpha[p.levels]=ato;
     }
-    p.pixels[p.levels++]=to;
-    reduce(from,to,w,h);
+    if (use_f16) {
+      PtHalf4 *from=p.half_pixels[p.levels-1],*to=malloc(sizeof(PtHalf4)*nw*nh);
+      if (!to) { drop(&p); return "Scene3D mip allocation failed"; }
+      p.half_pixels[p.levels++]=to;
+      reduce_f16(from,to,w,h);
+    } else {
+      V *from=p.pixels[p.levels-1],*to=malloc(sizeof(V)*nw*nh);
+      if (!to) { drop(&p); return "Scene3D mip allocation failed"; }
+      p.pixels[p.levels++]=to;
+      reduce(from,to,w,h);
+    }
     w=nw; h=nh;
   }
   *dst=p;
@@ -435,7 +461,7 @@ void pt_retain(Maps *m) {
       unsigned w=p->width,h=p->height;
       size_t bytes=0;
       for (unsigned k=0;k<p->levels;k++) {
-        bytes+=(sizeof(V)+(p->alpha[k] ? sizeof(float) : 0))*w*h;
+        bytes+=((p->f16 ? sizeof(PtHalf4) : sizeof(V))+(p->alpha[k] ? sizeof(float) : 0))*w*h;
         w=(w+1)/2; h=(h+1)/2;
       }
       if (bytes>budget) drop(p);
@@ -451,10 +477,25 @@ static inline unsigned wrap(int i,int n,unsigned mode) {
   if (i<0) i+=period;
   return i>=n ? period-1-i : i;
 }
+static inline V mip_texel(const Mips *p,unsigned level,size_t idx) {
+  return p->f16 ? pt_half4_load(p->half_pixels[level][idx]) : p->pixels[level][idx];
+}
 static V sample(const Mips *p,unsigned mode,unsigned level,V2 uv) {
   int w=(p->width+(1u<<level)-1)>>level,h=(p->height+(1u<<level)-1)>>level;
   V2 xy=uv*(V2){w,h}-.5f;
   int x=(int)floorf(xy.x),y=(int)floorf(xy.y);
+  if (p->f16) {
+    const PtHalf4 *t=p->half_pixels[level];
+    if ((unsigned)x<(unsigned)(w-1) && (unsigned)y<(unsigned)(h-1)) {
+      t+=y*w+x;
+      return mix(mix(pt_half4_load(t[0]),pt_half4_load(t[1]),xy.x-x),
+                 mix(pt_half4_load(t[w]),pt_half4_load(t[w+1]),xy.x-x),xy.y-y);
+    }
+    int u=wrap(x,w,mode%3),a=wrap(x+1,w,mode%3);
+    int v=wrap(y,h,mode/3)*w,b=wrap(y+1,h,mode/3)*w;
+    return mix(mix(pt_half4_load(t[v+u]),pt_half4_load(t[v+a]),xy.x-x),
+               mix(pt_half4_load(t[b+u]),pt_half4_load(t[b+a]),xy.x-x),xy.y-y);
+  }
   const V *t=p->pixels[level];
   if ((unsigned)x<(unsigned)(w-1) && (unsigned)y<(unsigned)(h-1)) {
     t+=y*w+x;
@@ -472,7 +513,7 @@ V2 pt_tex_size(const Maps *m,float ref,bool color) {
 float pt_tex_level(const Maps *m,float ref,V2 uv,float lod) {
   unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;
   const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[0];
-  if (p->levels<=1 || !isfinite(uv.x) || !isfinite(uv.y)) return p->pixels[p->levels-1][0].x;
+  if (p->levels<=1 || !isfinite(uv.x) || !isfinite(uv.y)) return mip_texel(p,p->levels-1,0).x;
   if (fabsf(uv.x)>16000) uv.x=mode%3==1 ? sat(uv.x) : fmodf(uv.x,2);
   if (fabsf(uv.y)>16000) uv.y=mode/3==1 ? sat(uv.y) : fmodf(uv.y,2);
   float clamped=bound(lod,0.f,(float)(p->levels-1));
@@ -484,7 +525,7 @@ float pt_tex_level(const Maps *m,float ref,V2 uv,float lod) {
 V pt_tex_level3(const Maps *m,float ref,bool color,V2 uv,float lod) {
   unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;
   const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[color];
-  if (p->levels<=1 || !isfinite(uv.x) || !isfinite(uv.y)) return p->pixels[p->levels-1][0];
+  if (p->levels<=1 || !isfinite(uv.x) || !isfinite(uv.y)) return mip_texel(p,p->levels-1,0);
   if (fabsf(uv.x)>16000) uv.x=mode%3==1 ? sat(uv.x) : fmodf(uv.x,2);
   if (fabsf(uv.y)>16000) uv.y=mode/3==1 ? sat(uv.y) : fmodf(uv.y,2);
   float clamped=bound(lod,0.f,(float)(p->levels-1));
@@ -496,19 +537,19 @@ V pt_tex_level3(const Maps *m,float ref,bool color,V2 uv,float lod) {
 V pt_tex(const Maps *m,float ref,bool color,V2 uv,V2 dx,V2 dy) {
   unsigned id=(unsigned)ref, mode=id>>BS_MAP_BIND_SHIFT;
   const Mips *p=&m->images[(id&BS_MAP_BIND_MASK)-1].role[color];
-  if (p->levels==1) return p->pixels[0][0];
+  if (p->levels==1) return mip_texel(p,0,0);
   V2 size={p->width,p->height},a=dx*size,b=dy*size;
   // Eigenvectors of J J^T are the two axes of the projected pixel in
   // texel space. Integrate the long one; only prefilter to the short one.
   float xx=a.x*a.x+b.x*b.x,xy=a.x*a.y+b.x*b.y,yy=a.y*a.y+b.y*b.y;
   float d=sqrtf(sq(xx-yy)+4*xy*xy),large=.5f*(xx+yy+d);
   float major=sqrtf(large),minor=hi(hi(1,major/16),sqrtf(hi(0,.5f*(xx+yy-d))));
-  if (!isfinite(major) || !isfinite(uv.x) || !isfinite(uv.y)) return p->pixels[p->levels-1][0];
+  if (!isfinite(major) || !isfinite(uv.x) || !isfinite(uv.y)) return mip_texel(p,p->levels-1,0);
   if (fabsf(uv.x)>16000) uv.x=mode%3==1 ? sat(uv.x) : fmodf(uv.x,2);
   if (fabsf(uv.y)>16000) uv.y=mode/3==1 ? sat(uv.y) : fmodf(uv.y,2);
   if (major<=1) return sample(p,mode,0,uv);
   float lod=log2f(minor);
-  if (lod>=p->levels-1) return p->pixels[p->levels-1][0];
+  if (lod>=p->levels-1) return mip_texel(p,p->levels-1,0);
   unsigned l=(unsigned)lod,n=(unsigned)bound(ceilf(major/minor-.05f),1,16);
   V2 axis=xx>yy ? (V2){large-yy,xy} : (V2){xy,large-xx};
   axis*=major/(hi(1.e-15f,sqrtf(axis.x*axis.x+axis.y*axis.y))*size);

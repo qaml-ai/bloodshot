@@ -10,8 +10,8 @@ typedef struct {
 } RtMaps;
 
 typedef struct {
-  uint32_t width,height,levels;
-  uint64_t offset[15];
+  uint32_t width,height,levels,f16;
+  const void *level[15];
 } RtImage;
 
 static inline

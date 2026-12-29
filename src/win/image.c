@@ -645,6 +645,15 @@ void bloodshot_image_close(uint64_t id) {
   }
 }
 
+uint64_t bloodshot_image_write_png_slice(const uint8_t *path, uint64_t path_len,
+                                         const uint8_t *px, uint64_t px_len,
+                                         uint64_t w, uint64_t h,
+                                         uint32_t is_bgra) {
+  (void)path; (void)path_len; (void)px; (void)px_len;
+  (void)w; (void)h; (void)is_bgra;
+  return 2uLL;
+}
+
 uint64_t bloodshot_encoder_sha256(uint64_t handle, const uint8_t *bgra,
                                      uint64_t length, uint8_t *hex,
                                      uint64_t capacity) {

@@ -601,10 +601,14 @@ static void row(void *ptr,unsigned y) {
 void pt_pixel(Exposure *e,unsigned x,unsigned y) { pixels(e,y,false,x,x+1); }
 
 const char *pt_transport(Exposure *e,PtQueue *queue,void *context) {
+  const World *w=e->world;
+  if (!queue || w->c[BS_CAM_PROBE_ITERS] || w->c[BS_CAM_DI_CANDIDATES]) {
+    const char *berr=pt_ensure_bvh((World *)w);
+    if (berr) return berr;
+  }
   if (!queue && !(e->control&Generic)) pt_specialize(e->world);
   const char *err=pt_bake(e);
   if (!err) err=pt_seed_di(e);
-  const World *w=e->world;
   if (!err) {
     if (e->cropped) plate_clear_roi(e);
     if (queue) err=queue(e,context);
@@ -697,18 +701,28 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   s->stellar=world.stellar && !c[BS_CAM_DENOISE_PASSES];
   e.lens=pt_lens(&world,0);
   plate_resolve_roi(&e,&world,c);
+  e.filter_tmp=tmp;
+  e.allow_gpu_filter=filter_here && !(aov.mask&PtAovDefault) && !e.cropped;
   pt_elapsed(&stamp,"world");
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
   uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];
   pt_elapsed(&stamp,"transport_total");
   if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
-  if (filter_here) pt_filter(&e,tmp);
+  if (filter_here && !e.filtered) {
+#ifdef __linux__
+    if (!s->optix || !pt_optix_filter_plate(&e,tmp))
+#endif
+      pt_filter(&e,tmp);
+  }
   pt_elapsed(&stamp,"guides_filter");
   if ((error=pt_photons(&e))) goto done;
   if ((error=pt_shafts(&e))) goto done;
   if ((aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte|PtAovLightGroups,&e,tick))) goto done;
-  if (s->reveal.mode) pt_reveal_apply(&e,&s->reveal);
+  if (s->reveal.mode) {
+    if ((error=pt_ensure_bvh(&world))) goto done;
+    pt_reveal_apply(&e,&s->reveal);
+  }
   for (size_t j=0;j<n;j++) {
     V4 v=e.output[j];
     if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }

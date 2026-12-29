@@ -213,7 +213,8 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
     return;
   }
   if ((frame.params.flags & BS_CANVAS_RESOLVE_MASK) == BS_CANVAS_RESOLVE_MASK) {
-    bs_canvas_copy_output(encoder, gpu.output, frame.params.stride, target, w, h);
+    if (!(frame.film.traced && frame.film.scene.optix))
+      bs_canvas_copy_output(encoder, gpu.output, frame.params.stride, target, w, h);
     frame.ready = true;
   }
   frame.drawn = true;

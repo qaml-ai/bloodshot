@@ -14,10 +14,11 @@ static __device__ float3 basis_x(float3 n) {
 }
 // Derive the brushed axis from position and UV differentials. This is
 // well-defined even for a mesh without UVs or a degenerate UV triangle.
-static __device__ float3 material_tangent(const RtDraw &o,const float *a,const float *b,const float *c,
+static __device__ float3 material_tangent(float3 bx,float3 by,float3 bz,
+                                          const float *a,const float *b,const float *c,
                                           float3 ab,float3 ac,float3 n) {
-  float3 edge=xyz(o.x)*ab.x+xyz(o.y)*ab.y+xyz(o.z)*ab.z;
-  float3 other=xyz(o.x)*ac.x+xyz(o.y)*ac.y+xyz(o.z)*ac.z;
+  float3 edge=bx*ab.x+by*ab.y+bz*ab.z;
+  float3 other=bx*ac.x+by*ac.y+bz*ac.z;
   float u=b[7]-a[7],v=c[7]-a[7];
   float det=(b[6]-a[6])*v-u*(c[6]-a[6]);
   float3 x=(edge*v-other*u)*copysignf(1.f,det);
@@ -66,7 +67,7 @@ static __device__ float2 stretched_energy(const float2 *lut,float nv,float rough
   return energy_mix(a,b,s-i);
 }
 static __device__ Bsdf closure(float3 albedo,float metallic,float roughness,float base_ior,
-                               float coat,float coat_roughness,float coat_ior,
+                               float coat,float coat_roughness,float coat_ior,float coat_kr,
                                float specular,float nv,const float2 *energy,float anisotropy,
                                float3 tangent,float3 normal,float3 wo,float ao,float water) {
   Bsdf b={};
@@ -122,9 +123,7 @@ static __device__ Bsdf closure(float3 albedo,float metallic,float roughness,floa
     // Internal returns under an untinted dielectric coating.
     float3 base=clipped(spec+b.remaining*b.kd);
     float3 fraction=clipped(spec/component_floor(base,1.e-6f))*(1.f-alpha);
-    float n=coat_ior;
-    float hemi=fmaxf(0.f,logf((10893.f*n-1438.2f)/(-774.4f*n*n+10212.f*n+1.f)));
-    float kr=1.f-(1.f-hemi)/(n*n),ks=coat_fresnel(nv,n);
+    float kr=coat_kr,ks=coat_fresnel(nv,coat_ior);
     float3 k=rgb(kr)+fraction*(ks-kr);
     float3 path=(rgb(1.f)-k)/component_floor(rgb(1.f)-k*base,1.e-6f);
     b.transmission=rgb(1.f-coat)+path*(coat*(1.f-refl));

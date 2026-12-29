@@ -17,7 +17,7 @@ static __device__ float3 opposite(const Surface &s) {
 // Resolve the reflected branch exactly only for a known terminal. This
 // preserves highlights from small panels without tracing two full paths.
 static __device__ bool glint(Ray ray,Net net,float3 &light,BsCamVec4 *groups,float3 scale) {
-  Hit h=intersect(ray,4,hash32(net.seed+net.sample*0x85ebca6bu),net.time());
+  Hit h=intersect<false>(ray,4,hash32(net.seed+net.sample*0x85ebca6bu),net.time());
   if (h.id==miss) {
     if (!frame.camera.shutter.z) return false;
     light=escaped(ray.d,0.f,0,false,false,groups,scale);

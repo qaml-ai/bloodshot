@@ -3,8 +3,10 @@
 #include "fire.h"
 #include "maps.h"
 #include "exclude.h"
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
+static _Atomic uint64_t g_next_bank_id;
 
 static bool integer(float x,float a,float b) {
   return x>=a && x<=b && x==floorf(x);
@@ -64,14 +66,15 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
       return "Scene3D paint outside [0,1]";
     Mesh m={.span=b->meshes[last].span};
-    if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
+    pt_mesh_bounds(&m,tail,in.i);
     pt_free_tree(&b->meshes[last].tree);
     b->meshes[last]=m;
     memcpy(b->vertices+cut,tail,4*(nv-cut));
     b->version++;
     return NULL;
   }
-  Bank next={.nv=nv,.packed_nv=nv,.ni=ni,.ns=ns,.version=b->version+1,.prefix=b->version+1};
+  uint64_t bid=b->id ? b->id : atomic_fetch_add_explicit(&g_next_bank_id,1,memory_order_relaxed)+1;
+  Bank next={.nv=nv,.packed_nv=nv,.ni=ni,.ns=ns,.id=bid,.version=b->version+1,.prefix=b->version+1};
   next.vertices=malloc(nv*4ull);
   next.indices=malloc(ni*4ull);
   next.spans=malloc(ns*4ull);
@@ -105,7 +108,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     }
     Mesh *m=next.meshes+k/4;
     m->span=(Span){s[k],s[k+1],s[k+2],s[k+3]};
-    if (!pt_mesh(m,next.vertices+8*s[k],in.i)) goto oom;
+    pt_mesh_bounds(m,next.vertices+8*s[k],in.i);
   }
   clear(b);
   *b=next;
@@ -367,7 +370,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     bool panel_light=kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT ||
                      kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK;
     if (panel_light && m->cone.y>0.f) o->mask&=~(uint32_t)Shadow;
-    Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
+    Box local=w->bank->meshes[o->mesh].bounds;
     boxes[j]=box_transform(local,o->open);
     if (o->moves) {
       if (m->close_origin.w==BS_MOTION_SRT) {
@@ -446,11 +449,11 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     if (err) { free(boxes); return err; }
     for (unsigned j=0;j<count;j++) if (w->objects[j].canopy) {
       const Object *o=w->objects+j;
-      boxes[j]=box_transform(node_box(o->canopy->tree.nodes[0]),o->open);
+      boxes[j]=box_transform(o->canopy->bounds,o->open);
     }
   }
-  if (!pt_build(&w->tree,boxes,count)) goto oom;
-  free(boxes);
+  w->boxes=boxes;
+  boxes=NULL;
   if (total>0 && !w->stellar && w->light_count>1) {
     unsigned sun=w->light_count,n_sun=0;
     bool has_dir=false;
@@ -513,6 +516,7 @@ void pt_release(World *w) {
     }
   }
   pt_free_tree(&w->tree);
+  free(w->boxes);
   free(w->null_vols);
   free(w->light_tree);
   free(w->cache);

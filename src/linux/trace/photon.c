@@ -46,7 +46,7 @@ static bool sun_bounds(const World *w,Sun *sun) {
       if (box.min.x>box.max.x) continue;
     } else {
       const Mesh *mesh=o->canopy ? o->canopy : &w->bank->meshes[o->mesh];
-      Box local=node_box(mesh->tree.nodes[0]);
+      Box local=mesh->bounds;
       V mid=.5f*(local.max+local.min),half=.5f*(local.max-local.min);
       unsigned keys=!o->moves ? 1u : o->m.close_origin.w==BS_MOTION_SRT ? BS_MOTION_SRT_KEYS : 2u;
       for (unsigned k=0;k<keys;k++) {
@@ -411,6 +411,8 @@ static void chroma(void *ptr,unsigned y) {
 const char *pt_photons(Exposure *e) {
   const World *w=e->world;
   if (!w->c[BS_CAM_PHOTONS] || !w->glass) return NULL;
+  const char *berr=pt_ensure_bvh((World *)w);
+  if (berr) return berr;
   bool dispersive=false;
   if (w->dispersion) {
     for (unsigned j=0;j<w->count;j++) {

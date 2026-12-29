@@ -421,6 +421,7 @@ const char *pt_pick(Scene *s, const uint32_t *ext_of_draw, uint64_t neod,
 
   World world;
   const char *err = pt_world(&world, s, c);
+  if (!err) err = pt_ensure_bvh(&world);
   if (err) {
     pt_release(&world);
     return err;

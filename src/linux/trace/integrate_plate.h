@@ -57,7 +57,7 @@ static void plate_drop(void *ptr) {
 }
 static void plate_init(void) { plate_key_ok=pthread_key_create(&plate_key,plate_drop)==0; }
 static PlateScratch *plate_acquire(size_t n) {
-  if (n>2097152) return NULL; // cap persistent TLS cache at ~2M pixels (1080p)
+  if (n>8388608) return NULL; // cap persistent TLS cache at ~8.4M pixels (4K UHD)
   pthread_once(&plate_once,plate_init);
   if (!plate_key_ok) return NULL;
   PlateScratch *ps=pthread_getspecific(plate_key);

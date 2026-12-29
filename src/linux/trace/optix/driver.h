@@ -14,8 +14,11 @@
 #include "../timing.h"
 #include "resident.h"
 
-static const char program[]={
-#embed <trace.ptx>
+static const unsigned char program[]={
+#embed <trace.optixir>
+};
+static const char filter_program[]={
+#embed <filter.ptx>
 ,0};
 
 typedef struct {
@@ -32,11 +35,13 @@ typedef struct {
   OptixFunctionTable api;
   OptixDeviceContext context;
   Pipeline general,rigid;
+  CUmodule filter_mod;
+  CUfunction filter_fn;
   Resident scene;
   CUstream build,trace;
   CUevent ready;
-  bool direct;
-  uintptr_t planes[3];
+  bool direct,ser;
+  uintptr_t planes[4];
   size_t pixels;
 } Driver;
 static Driver gpu;
@@ -88,6 +93,12 @@ static bool initialize(Request *r) {
       integrated && cuDeviceGetAttribute(&pageable,CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,gpu.device)==CUDA_SUCCESS &&
       pageable && cuDeviceGetAttribute(&tables,CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
                                         gpu.device)==CUDA_SUCCESS && tables;
+  unsigned ser_flags=0;
+  if (gpu.api.optixDeviceContextGetProperty(gpu.context,
+        OPTIX_DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING,&ser_flags,sizeof ser_flags)==OPTIX_SUCCESS)
+    gpu.ser=ser_flags!=0;
+  if (cuModuleLoadData(&gpu.filter_mod,filter_program)==CUDA_SUCCESS)
+    (void)cuModuleGetFunction(&gpu.filter_fn,gpu.filter_mod,"pt_optix_filter_pass");
   return true;
 }
 
@@ -105,6 +116,30 @@ static bool rigid_scene(const RtFrame *f) {
   return true;
 }
 
+static unsigned reg_budget(bool rigid) {
+  const char *s=getenv(rigid ? "BLOODSHOT_OPTIX_RIGID_REGS" : "BLOODSHOT_OPTIX_REGS");
+  if (s && *s) {
+    long v=strtol(s,NULL,10);
+    if (v>=0 && v<=255) return (unsigned)v;
+  }
+  return 192u;
+}
+
+static uint32_t ser_mode(void) {
+  const char *s=getenv("BLOODSHOT_OPTIX_SER");
+  if (s && *s) {
+    long v=strtol(s,NULL,10);
+    if (v>=0 && v<=2) return (uint32_t)v;
+  }
+  return gpu.ser ? 2u : 0u;
+}
+
+static bool gpu_filter_enabled(void) {
+  const char *s=getenv("BLOODSHOT_OPTIX_GPU_FILTER");
+  if (s && *s) return strcmp(s,"0")!=0;
+  return gpu.filter_fn!=NULL;
+}
+
 static bool pipeline(Request *r) {
   if (!gpu.context && !initialize(r)) return false;
   Pipeline *p=r->pass;
@@ -116,18 +151,17 @@ static bool pipeline(Request *r) {
     .numPayloadValues=5,.numAttributeValues=2,.pipelineLaunchParamsVariableName="frame",
     .usesPrimitiveTypeFlags=OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE|(rigid ? 0 : OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM)
   };
-  // Leave headroom for live BSDF values across trace calls. On GB10 the
-  // default register budget more than doubled the time of a 48-spp launch.
-  OptixModuleCompileOptions options={.maxRegisterCount=192,
+  OptixModuleCompileOptions options={.maxRegisterCount=reg_budget(rigid),
     .optLevel=OPTIX_COMPILE_OPTIMIZATION_DEFAULT,.debugLevel=OPTIX_COMPILE_DEBUG_LEVEL_NONE};
   size_t length=sizeof r->log;
-  OPTIX(optixModuleCreate(gpu.context,&options,&compile,program,sizeof program-1,r->log,&length,&p->module));
+  OPTIX(optixModuleCreate(gpu.context,&options,&compile,(const char *)program,sizeof program,
+                          r->log,&length,&p->module));
 
   OptixProgramGroupDesc stages[]={
     {.kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN,.raygen={p->module,rigid ? "__raygen__rigid" : "__raygen__paths"}},
-    {.kind=OPTIX_PROGRAM_GROUP_KIND_MISS,.miss={p->module,"__miss__sky"}},
+    {.kind=OPTIX_PROGRAM_GROUP_KIND_MISS,.miss={p->module,rigid ? "__miss__nop" : "__miss__sky"}},
     {.kind=OPTIX_PROGRAM_GROUP_KIND_HITGROUP,
-     .hitgroup={.moduleCH=p->module,.entryFunctionNameCH="__closesthit__triangle",
+     .hitgroup={.moduleCH=p->module,.entryFunctionNameCH=rigid ? "__closesthit__nop" : "__closesthit__triangle",
                 .moduleAH=rigid ? NULL : p->module,.entryFunctionNameAH=rigid ? NULL : "__anyhit__coverage"}},
     {.kind=OPTIX_PROGRAM_GROUP_KIND_HITGROUP,
      .hitgroup={.moduleCH=p->module,.entryFunctionNameCH="__closesthit__sphere",
@@ -194,7 +228,7 @@ static bool reserve(Request *r,Allocation *a,size_t bytes) {
   return true;
 }
 
-static bool upload(Request *r,CUdeviceptr *ptr,const void *src,size_t bytes) {
+static bool pool_slot(Request *r,Allocation **out) {
   Pool *p=r->pool;
   if (p->used==p->capacity) {
     size_t n=p->capacity ? 2*p->capacity : 16;
@@ -207,26 +241,72 @@ static bool upload(Request *r,CUdeviceptr *ptr,const void *src,size_t bytes) {
     p->slots=slots;
     p->capacity=n;
   }
-  Allocation *a=p->slots+p->used++;
-  if (!reserve(r,a,bytes)) return false;
+  *out=p->slots+p->used++;
+  return true;
+}
+
+static bool upload(Request *r,CUdeviceptr *ptr,const void *src,size_t bytes) {
+  Allocation *a;
+  if (!pool_slot(r,&a) || !reserve(r,a,bytes)) return false;
   *ptr=a->ptr;
   if (src) CUDA(cuMemcpyHtoD(*ptr,src,bytes));
   return true;
 }
 
-static bool build(Request *r,const OptixBuildInput *input,unsigned keys,OptixTraversableHandle *handle) {
-  OptixAccelBuildOptions options={.buildFlags=OPTIX_BUILD_FLAG_PREFER_FAST_TRACE,
+static bool adopt(Request *r,CUdeviceptr ptr,size_t bytes) {
+  Allocation *a;
+  if (!pool_slot(r,&a)) { cuMemFree(ptr); return false; }
+  if (a->ptr) CUDA(cuMemFree(a->ptr));
+  *a=(Allocation){ptr,bytes};
+  return true;
+}
+
+static bool upload_named(Request *r,Allocation *a,const void *src,size_t bytes,CUstream stream) {
+  if (!reserve(r,a,bytes)) return false;
+  if (src) {
+    if (stream) CUDA(cuMemcpyHtoDAsync(a->ptr,src,bytes,stream));
+    else CUDA(cuMemcpyHtoD(a->ptr,src,bytes));
+  }
+  return true;
+}
+
+static bool build(Request *r,const OptixBuildInput *input,unsigned keys,bool compact,
+                  OptixTraversableHandle *handle) {
+  unsigned flags=OPTIX_BUILD_FLAG_PREFER_FAST_TRACE|(compact ? OPTIX_BUILD_FLAG_ALLOW_COMPACTION : 0);
+  OptixAccelBuildOptions options={.buildFlags=flags,
     .operation=OPTIX_BUILD_OPERATION_BUILD,.motionOptions={.numKeys=keys,.timeEnd=1.f}};
   OptixAccelBufferSizes sizes;
   OPTIX(optixAccelComputeMemoryUsage(gpu.context,&options,input,1,&sizes));
-  CUdeviceptr out;
-  if (!upload(r,&out,NULL,sizes.outputSizeInBytes) ||
-      !reserve(r,&gpu.scene.scratch,sizes.tempSizeInBytes)) return false;
-  // Ordered builds share scratch. Dynamic frame uploads can run in
-  // parallel on the host without a device-wide barrier after each GAS.
+  if (!reserve(r,&gpu.scene.scratch,sizes.tempSizeInBytes)) return false;
   CUDA(cuStreamSynchronize(0));
-  OPTIX(optixAccelBuild(gpu.context,gpu.build,&options,input,1,gpu.scene.scratch.ptr,
-                        sizes.tempSizeInBytes,out,sizes.outputSizeInBytes,handle,NULL,0));
+  if (compact) {
+    if (!gpu.scene.compact_size) CUDA(cuMemAlloc(&gpu.scene.compact_size,sizeof(uint64_t)));
+    CUdeviceptr raw=0;
+    CUDA(cuMemAlloc(&raw,sizes.outputSizeInBytes));
+    OptixAccelEmitDesc emit={.result=gpu.scene.compact_size,.type=OPTIX_PROPERTY_TYPE_COMPACTED_SIZE};
+    OptixResult res=gpu.api.optixAccelBuild(gpu.context,gpu.build,&options,input,1,
+                                            gpu.scene.scratch.ptr,sizes.tempSizeInBytes,
+                                            raw,sizes.outputSizeInBytes,handle,&emit,1);
+    if (res!=OPTIX_SUCCESS) { cuMemFree(raw); return optix_ok(r,res,"optixAccelBuild"); }
+    CUDA(cuStreamSynchronize(gpu.build));
+    uint64_t compacted=0;
+    CUDA(cuMemcpyDtoH(&compacted,gpu.scene.compact_size,sizeof compacted));
+    if (compacted>0 && compacted<sizes.outputSizeInBytes) {
+      CUdeviceptr out=0;
+      if (!upload(r,&out,NULL,compacted)) { cuMemFree(raw); return false; }
+      res=gpu.api.optixAccelCompact(gpu.context,gpu.build,*handle,out,compacted,handle);
+      if (res!=OPTIX_SUCCESS) { cuMemFree(raw); return optix_ok(r,res,"optixAccelCompact"); }
+      CUDA(cuStreamSynchronize(gpu.build));
+      cuMemFree(raw);
+    } else if (!adopt(r,raw,sizes.outputSizeInBytes)) {
+      return false;
+    }
+  } else {
+    CUdeviceptr out=0;
+    if (!upload(r,&out,NULL,sizes.outputSizeInBytes)) return false;
+    OPTIX(optixAccelBuild(gpu.context,gpu.build,&options,input,1,gpu.scene.scratch.ptr,
+                          sizes.tempSizeInBytes,out,sizes.outputSizeInBytes,handle,NULL,0));
+  }
   if (input->type==OPTIX_BUILD_INPUT_TYPE_INSTANCES) ++r->tlas;
   else ++r->blas;
   return true;
@@ -285,14 +365,149 @@ static void populate(void *plane,size_t bytes) {
 #endif
 }
 
-static bool launch(Request *r,const RtFrame *f) {
+static bool bind_textures(Request *r,const RtFrame *f,RtLaunch *d,CUstream stream) {
+  Resident *s=&gpu.scene;
+  const RtLaunch *h=&f->launch;
+  if (!h->image_count) { d->images=NULL; return true; }
+  if (s->maps_key==f->maps_key && s->cached_images==h->image_count && s->images_buf.ptr) {
+    d->images=(const RtImage *)(uintptr_t)s->images_buf.ptr;
+    return true;
+  }
+  if (gpu.direct) {
+    if (!upload_named(r,&s->images_buf,h->images,h->image_count*sizeof(RtImage),stream)) return false;
+    s->maps_key=f->maps_key;
+    s->cached_images=h->image_count;
+    d->images=(const RtImage *)(uintptr_t)s->images_buf.ptr;
+    return true;
+  }
+  size_t total_bytes=0;
+  for (unsigned i=0;i<h->image_count;i++) {
+    const RtImage *im=h->images+i;
+    size_t elem=im->f16 ? 8u : sizeof(BsCamVec4);
+    unsigned w=im->width,hh=im->height;
+    for (unsigned l=0;l<im->levels;l++) {
+      total_bytes=(total_bytes+15u)&~(size_t)15u;
+      total_bytes+=(size_t)w*hh*elem;
+      w=(w+1)/2; hh=(hh+1)/2;
+    }
+  }
+  if (!reserve(r,&s->texels_buf,total_bytes)) return false;
+  RtImage *dev=calloc(h->image_count,sizeof *dev);
+  if (!dev) { snprintf(r->message,r->capacity,"cannot allocate OptiX device image descriptors"); return false; }
+  size_t offset=0;
+  for (unsigned i=0;i<h->image_count;i++) {
+    const RtImage *im=h->images+i;
+    dev[i]=*im;
+    size_t elem=im->f16 ? 8u : sizeof(BsCamVec4);
+    unsigned w=im->width,hh=im->height;
+    for (unsigned l=0;l<im->levels;l++) {
+      offset=(offset+15u)&~(size_t)15u;
+      size_t bytes=(size_t)w*hh*elem;
+      CUdeviceptr dst=s->texels_buf.ptr+offset;
+      if (!cuda_ok(r,cuMemcpyHtoD(dst,im->level[l],bytes),"upload mip level")) {
+        free(dev);
+        return false;
+      }
+      dev[i].level[l]=(const void *)(uintptr_t)dst;
+      offset+=bytes;
+      w=(w+1)/2; hh=(hh+1)/2;
+    }
+  }
+  bool ok=upload_named(r,&s->images_buf,dev,h->image_count*sizeof(RtImage),0);
+  free(dev);
+  if (!ok) return false;
+  CUDA(cuStreamSynchronize(0));
+  s->maps_key=f->maps_key;
+  s->cached_images=h->image_count;
+  d->images=(const RtImage *)(uintptr_t)s->images_buf.ptr;
+  return true;
+}
+
+static bool bind_dome(Request *r,const RtFrame *f,RtLaunch *d) {
+  Resident *s=&gpu.scene;
+  const RtLaunch *h=&f->launch;
+  size_t sky=(size_t)h->sky_width*h->sky_height;
+  if (!sky) return true;
+  if (gpu.direct) return true;
+  if (s->dome_id!=f->dome_id || !s->sky_buf.ptr) {
+    if (!upload_named(r,&s->sky_buf,h->sky,sky*sizeof(BsCamVec4),0) ||
+        !upload_named(r,&s->cdf_buf,h->cdf,(sky+1)*sizeof(double),0) ||
+        !upload_named(r,&s->row_cdf_buf,h->row_cdf,((size_t)h->sky_height+1)*sizeof(double),0) ||
+        !upload_named(r,&s->row_cos_buf,h->row_cos,((size_t)h->sky_height+1)*sizeof(float),0) ||
+        !upload_named(r,&s->sky_pdf_buf,h->sky_pdf,sky*sizeof(float),0))
+      return false;
+    CUDA(cuStreamSynchronize(0));
+    s->dome_id=f->dome_id;
+  }
+  d->sky=(const BsCamVec4 *)(uintptr_t)s->sky_buf.ptr;
+  d->cdf=(const double *)(uintptr_t)s->cdf_buf.ptr;
+  d->row_cdf=(const double *)(uintptr_t)s->row_cdf_buf.ptr;
+  d->row_cos=(const float *)(uintptr_t)s->row_cos_buf.ptr;
+  d->sky_pdf=(const float *)(uintptr_t)s->sky_pdf_buf.ptr;
+  return true;
+}
+
+static bool run_gpu_filter(Request *r,const RtFrame *f,const RtLaunch *d) {
+  Resident *s=&gpu.scene;
+  size_t pixels=(size_t)d->width*d->height;
+  bool split=d->glossy!=NULL;
+  BsCamVec4 *tmp=NULL;
+  if (gpu.direct) {
+    tmp=f->filter_tmp;
+  } else {
+    size_t bytes=(split ? 2u : 1u)*pixels*sizeof(BsCamVec4);
+    if (!reserve(r,&s->filter_tmp_buf,bytes)) return false;
+    tmp=(BsCamVec4 *)(uintptr_t)s->filter_tmp_buf.ptr;
+  }
+  const BsCamera *c=&d->camera;
+  float spp=c->quality.x,opq=c->limits.z;
+  float budget=(opq!=0.f && opq<spp) ? opq : spp;
+  uint32_t no_hist=c->temporal.y==0.f ? 1u : 0u;
+  float cov_filter=c->temporal.z;
+  float tan_open=c->eye.w,tan_close=c->closeEye.w;
+  float slope=tan_close>0.f ? .5f*(tan_open+tan_close) : tan_open;
+  float lr=tan_close>0.f ? .5f*(c->sky.w+c->shutter.x) : c->sky.w;
+  float inv_focus=tan_close>0.f ? .5f*(1.f/c->target.w+1.f/c->closeTarget.w) : 1.f/c->target.w;
+
+  BsCamVec4 *from=d->output,*to=tmp;
+  BsCamVec4 *gfrom=split ? d->glossy : NULL,*gto=split ? tmp+pixels : NULL;
+  unsigned gx=(d->width+15u)/16u,gy=(d->height+15u)/16u;
+  for (uint32_t pass=0;pass<f->filter_passes;pass++) {
+    uint32_t last=(pass+1u==f->filter_passes) ? 1u : 0u;
+    bool last_cov=no_hist && last && cov_filter>0.f;
+    float pupil=(last_cov && slope>0.f && !f->filter_wide) ? lr*(float)d->height/(2.f*slope) : 0.f;
+    RtFilterParams fp={
+      .from=from,.gfrom=gfrom,.to=to,.gto=gto,.guide=d->guide,
+      .width=d->width,.height=d->height,.pass=pass,.last=last,
+      .wide=f->filter_wide,.no_hist=no_hist,.budget=budget,.coverage_filter=cov_filter,
+      .phi_n=c->tuning.x,.phi_z=c->tuning.y,.slope=slope,.pupil=pupil,.inv_focus=inv_focus
+    };
+    void *args[]={&fp};
+    CUDA(cuLaunchKernel(gpu.filter_fn,gx,gy,1,16,16,1,0,gpu.trace,args,NULL));
+    BsCamVec4 *next_from=to;
+    to=from;
+    from=next_from;
+    if (split) {
+      BsCamVec4 *next_gfrom=gto;
+      gto=gfrom;
+      gfrom=next_gfrom;
+    }
+  }
+  if (from!=d->output)
+    CUDA(cuMemcpyAsync((CUdeviceptr)d->output,(CUdeviceptr)from,pixels*sizeof(BsCamVec4),gpu.trace));
+  return true;
+}
+
+static bool launch(Request *r,const RtFrame *f,bool *did_filter) {
+  *did_filter=false;
+  Resident *s=&gpu.scene;
   const RtLaunch *h=&f->launch;
   RtLaunch d=*h;
-  CUdeviceptr ptr;
-  size_t pixels=(size_t)h->width*h->height,sky=(size_t)h->sky_width*h->sky_height;
-#define BUFFER(field,src,bytes) do { \
-    if (!upload(r,&ptr,(src),(bytes))) return false; \
-    d.field=(void *)(uintptr_t)ptr; \
+  d.use_ser=ser_mode();
+  size_t pixels=(size_t)h->width*h->height;
+#define NAMED(field,slot,src,bytes,stream) do { \
+    if (!upload_named(r,&s->slot,(src),(bytes),(stream))) return false; \
+    d.field=(void *)(uintptr_t)s->slot.ptr; \
   } while (0)
   if (!hierarchy(r,f,&d)) return false;
   if (r->stamp) {
@@ -300,53 +515,51 @@ static bool launch(Request *r,const RtFrame *f) {
     pt_elapsed(&r->stamp,"geometry");
     fprintf(stderr,"trace cache: blas=%u tlas=%u\n",r->blas,r->tlas);
   }
-  r->pool=&gpu.scene.frame;
-  r->pool->used=0;
-  if (h->count) BUFFER(draws,h->draws,h->count*sizeof(RtDraw));
-  if (h->image_count) {
-    BUFFER(images,h->images,h->image_count*sizeof(RtImage));
-    BUFFER(texels,h->texels,h->texel_count*sizeof(BsCamVec4));
-  }
+  CUstream upload_stream=f->shade ? 0 : gpu.trace;
+  if (h->count) NAMED(draws,draws_buf,h->draws,h->count*sizeof(RtDraw),upload_stream);
+  if (!bind_textures(r,f,&d,upload_stream)) return false;
   if (f->shade) {
-    BUFFER(rays,NULL,RtBatchSize*sizeof(RtRay));
-    BUFFER(hits,NULL,RtBatchSize*sizeof(RtHit));
-    if (!upload(r,&ptr,&d,sizeof d)) return false;
+    NAMED(rays,rays_buf,NULL,RtBatchSize*sizeof(RtRay),0);
+    NAMED(hits,hits_buf,NULL,RtBatchSize*sizeof(RtHit),0);
+    if (!upload_named(r,&s->params_buf,&d,sizeof d,0)) return false;
     CUDA(cuEventSynchronize(gpu.ready));
     CUDA(cuStreamSynchronize(0));
     pt_elapsed(&r->stamp,"upload");
-    Batch batch={.request=r,.device=&d,.params=ptr,.mutex=PTHREAD_MUTEX_INITIALIZER};
+    Batch batch={.request=r,.device=&d,.params=s->params_buf.ptr,.mutex=PTHREAD_MUTEX_INITIALIZER};
     const char *error=f->shade(f->host,submit,&batch);
     pthread_mutex_destroy(&batch.mutex);
     pt_elapsed(&r->stamp,"host_shading_and_queries");
     if (error && !r->message[0]) snprintf(r->message,r->capacity,"%s",error);
     return !error;
   }
-  if (h->motion_count) BUFFER(motion,h->motion,h->motion_count*sizeof(RtMatrix));
+  if (h->motion_count) NAMED(motion,motion_buf,h->motion,h->motion_count*sizeof(RtMatrix),gpu.trace);
   // Both tables are immutable constants for the lifetime of this module.
-  if (!gpu.scene.sobol) {
+  if (!s->sobol) {
     size_t n=1024*128*sizeof(uint16_t);
-    CUDA(cuMemAlloc(&gpu.scene.sobol,n));
-    CUDA(cuMemcpyHtoD(gpu.scene.sobol,h->sobol,n));
-    CUDA(cuMemAlloc(&gpu.scene.energy,BS_OPTIX_ENERGY_BYTES));
-    CUDA(cuMemcpyHtoD(gpu.scene.energy,h->energy,BS_OPTIX_ENERGY_BYTES));
+    CUDA(cuMemAlloc(&s->sobol,n));
+    CUDA(cuMemcpyHtoD(s->sobol,h->sobol,n));
+    CUDA(cuMemAlloc(&s->energy,BS_OPTIX_ENERGY_BYTES));
+    CUDA(cuMemcpyHtoD(s->energy,h->energy,BS_OPTIX_ENERGY_BYTES));
+    CUDA(cuStreamSynchronize(0));
   }
-  d.sobol=(const uint16_t *)gpu.scene.sobol;
-  d.energy=(const void *)gpu.scene.energy;
-  if (h->backdrop) BUFFER(backdrop,h->backdrop,pixels*sizeof(BsCamVec4));
-  if (sky) {
-    BUFFER(sky,h->sky,sky*sizeof(BsCamVec4));
-    BUFFER(cdf,h->cdf,(sky+1)*sizeof(double));
-  }
+  d.sobol=(const uint16_t *)s->sobol;
+  d.energy=(const void *)s->energy;
+  if (h->backdrop && !gpu.direct) NAMED(backdrop,backdrop_buf,h->backdrop,pixels*sizeof(BsCamVec4),gpu.trace);
+  if (!bind_dome(r,f,&d)) return false;
+  bool do_filter=f->filter_passes>0 && d.guide!=NULL && gpu_filter_enabled() &&
+                 (!gpu.direct || f->filter_tmp!=NULL);
   // A direct launch borrows these host planes only up to the stream
   // synchronization below. Output planes are never part of the scene key.
   if (gpu.direct) {
-    // The host plate pool normally keeps these three planes live. The
-    // addresses are only a hint to suppress redundant kernel advice.
-    uintptr_t planes[]={(uintptr_t)h->output,(uintptr_t)h->glossy,(uintptr_t)h->guide};
+    // The host plate pool normally keeps these planes live. The addresses
+    // are only a hint to suppress redundant kernel advice.
+    uintptr_t planes[]={(uintptr_t)h->output,(uintptr_t)h->glossy,(uintptr_t)h->guide,
+                        (uintptr_t)(do_filter ? f->filter_tmp : NULL)};
     if (gpu.pixels!=pixels || memcmp(planes,gpu.planes,sizeof planes)) {
       populate(h->output,pixels*sizeof(BsCamVec4));
       populate(h->glossy,pixels*sizeof(BsCamVec4));
       populate(h->guide,pixels*sizeof(RtGuide));
+      if (do_filter) populate(f->filter_tmp,(h->glossy ? 2u : 1u)*pixels*sizeof(BsCamVec4));
       memcpy(gpu.planes,planes,sizeof planes);
       gpu.pixels=pixels;
     }
@@ -354,24 +567,34 @@ static bool launch(Request *r,const RtFrame *f) {
     populate(h->matte,pixels*sizeof(BsCamVec4));
     populate(h->groups,8*pixels*sizeof(BsCamVec4));
   } else {
-    BUFFER(output,NULL,pixels*sizeof(BsCamVec4));
-    if (h->glossy) BUFFER(glossy,NULL,pixels*sizeof(BsCamVec4));
-    if (h->guide) BUFFER(guide,NULL,pixels*sizeof(RtGuide));
-    if (h->media) BUFFER(media,NULL,3*pixels*sizeof(BsCamVec4));
-    if (h->matte) BUFFER(matte,NULL,pixels*sizeof(BsCamVec4));
-    if (h->groups) BUFFER(groups,NULL,8*pixels*sizeof(BsCamVec4));
+    NAMED(output,out_buf,NULL,pixels*sizeof(BsCamVec4),0);
+    if (h->glossy) NAMED(glossy,glossy_buf,NULL,pixels*sizeof(BsCamVec4),0);
+    if (h->guide) NAMED(guide,guide_buf,NULL,pixels*sizeof(RtGuide),0);
+    if (h->media) NAMED(media,media_buf,NULL,3*pixels*sizeof(BsCamVec4),0);
+    if (h->matte) NAMED(matte,matte_buf,NULL,pixels*sizeof(BsCamVec4),0);
+    if (h->groups) NAMED(groups,groups_buf,NULL,8*pixels*sizeof(BsCamVec4),0);
   }
-#undef BUFFER
-  if (!upload(r,&ptr,&d,sizeof d)) return false;
-  CUDA(cuStreamSynchronize(0));
+#undef NAMED
+  if (!upload_named(r,&s->params_buf,&d,sizeof d,gpu.trace)) return false;
   CUDA(cuStreamWaitEvent(gpu.trace,gpu.ready,0));
   pt_elapsed(&r->stamp,"upload");
-  OPTIX(optixLaunch(r->pass->pipeline,gpu.trace,ptr,sizeof d,&r->pass->sbt,d.width,d.height,1));
-  CUDA(cuStreamSynchronize(gpu.trace));
-  pt_elapsed(&r->stamp,"launch");
+  OPTIX(optixLaunch(r->pass->pipeline,gpu.trace,s->params_buf.ptr,sizeof d,&r->pass->sbt,d.width,d.height,1));
+  if (do_filter) {
+    if (r->stamp) {
+      CUDA(cuStreamSynchronize(gpu.trace));
+      pt_elapsed(&r->stamp,"launch");
+    }
+    if (!run_gpu_filter(r,f,&d)) return false;
+    CUDA(cuStreamSynchronize(gpu.trace));
+    pt_elapsed(&r->stamp,"gpu_filter");
+    *did_filter=true;
+  } else {
+    CUDA(cuStreamSynchronize(gpu.trace));
+    pt_elapsed(&r->stamp,"launch");
+  }
   if (gpu.direct) return true;
   CUDA(cuMemcpyDtoH(h->output,(CUdeviceptr)d.output,pixels*sizeof(BsCamVec4)));
-  if (h->glossy) CUDA(cuMemcpyDtoH(h->glossy,(CUdeviceptr)d.glossy,pixels*sizeof(BsCamVec4)));
+  if (h->glossy && !do_filter) CUDA(cuMemcpyDtoH(h->glossy,(CUdeviceptr)d.glossy,pixels*sizeof(BsCamVec4)));
   if (h->guide) CUDA(cuMemcpyDtoH(h->guide,(CUdeviceptr)d.guide,pixels*sizeof(RtGuide)));
   if (h->media) CUDA(cuMemcpyDtoH(h->media,(CUdeviceptr)d.media,3*pixels*sizeof(BsCamVec4)));
   if (h->matte) CUDA(cuMemcpyDtoH(h->matte,(CUdeviceptr)d.matte,pixels*sizeof(BsCamVec4)));
@@ -388,13 +611,14 @@ int pt_optix_render(uint64_t abi,const RtFrame *f,char *message,size_t capacity)
   message[0]=0;
   Request request={.message=message,.capacity=capacity,.stamp=pt_timer()};
   Request *r=&request;
-  bool ok=false;
+  bool ok=false,did_filter=false;
   pthread_mutex_lock(&lock);
   if (push_context(r)) {
     CUcontext previous;
     r->pass=rigid_scene(f) ? &gpu.rigid : &gpu.general;
     if (!r->pass->pipeline && !pipeline(r)) {
       release_scene(&gpu.scene);
+      if (gpu.filter_mod) cuModuleUnload(gpu.filter_mod);
       if (gpu.ready) cuEventDestroy(gpu.ready);
       if (gpu.trace) cuStreamDestroy(gpu.trace);
       if (gpu.build) cuStreamDestroy(gpu.build);
@@ -407,9 +631,8 @@ int pt_optix_render(uint64_t abi,const RtFrame *f,char *message,size_t capacity)
       gpu=(Driver){0};
     } else {
       pt_elapsed(&r->stamp,"pipeline");
-      ok=launch(r,f);
-      if (ok) trim(&gpu.scene.frame);
-      else {
+      ok=launch(r,f,&did_filter);
+      if (!ok) {
         // Never let a partial upload or build become the next cache hit.
         cuStreamSynchronize(gpu.build);
         cuStreamSynchronize(gpu.trace);
@@ -419,10 +642,51 @@ int pt_optix_render(uint64_t abi,const RtFrame *f,char *message,size_t capacity)
       if (ok) ok=cuda_ok(r,pop,"restore CUDA context");
       if (ok && f->shade) snprintf(message,capacity,"%s, OptiX %d, batched %llu rays, host shading",
           gpu.name,OPTIX_VERSION,(unsigned long long)r->rays);
-      else if (ok) snprintf(message,capacity,"%s, OptiX %d, device shading%s",gpu.name,OPTIX_VERSION,
-                            r->pass==&gpu.rigid ? " (rigid)" : "");
+      else if (ok) snprintf(message,capacity,"%s, OptiX %d, device shading%s%s%s",gpu.name,OPTIX_VERSION,
+                            r->pass==&gpu.rigid ? " (rigid)" : "",
+                            ser_mode() ? "+SER" : "",
+                            did_filter ? "+gpu-filter" : "");
     }
   }
   pthread_mutex_unlock(&lock);
-  return ok;
+  return ok ? (did_filter ? 2 : 1) : 0;
+}
+
+int pt_optix_filter(uint64_t abi,const RtFilterJob *job,char *message,size_t capacity) {
+  if (abi!=BS_OPTIX_ABI || !job || !job->passes || !job->output || !job->guide) return 0;
+  if (message && capacity) message[0]=0;
+  Request request={.message=message,.capacity=capacity,.stamp=pt_timer()};
+  Request *r=&request;
+  bool ok=false;
+  pthread_mutex_lock(&lock);
+  if (gpu.cuda && gpu.filter_fn && gpu_filter_enabled() && push_context(r)) {
+    CUcontext previous;
+    Resident *s=&gpu.scene;
+    size_t pixels=(size_t)job->width*job->height;
+    RtFrame f={.filter_tmp=job->filter_tmp,.filter_passes=job->passes,.filter_wide=job->wide};
+    RtLaunch d={.camera=job->camera,.output=job->output,.glossy=job->glossy,.guide=(RtGuide *)job->guide,
+                .width=job->width,.height=job->height};
+    ok=true;
+    if (gpu.direct) {
+      populate(job->filter_tmp,(job->glossy ? 2u : 1u)*pixels*sizeof(BsCamVec4));
+    } else {
+      ok=upload_named(r,&s->out_buf,job->output,pixels*sizeof(BsCamVec4),gpu.trace) &&
+         (!job->glossy || upload_named(r,&s->glossy_buf,job->glossy,pixels*sizeof(BsCamVec4),gpu.trace)) &&
+         upload_named(r,&s->guide_buf,job->guide,pixels*sizeof(RtGuide),gpu.trace);
+      if (ok) {
+        d.output=(BsCamVec4 *)(uintptr_t)s->out_buf.ptr;
+        d.glossy=job->glossy ? (BsCamVec4 *)(uintptr_t)s->glossy_buf.ptr : NULL;
+        d.guide=(RtGuide *)(uintptr_t)s->guide_buf.ptr;
+      }
+    }
+    if (ok) ok=run_gpu_filter(r,&f,&d);
+    if (ok) ok=cuda_ok(r,cuStreamSynchronize(gpu.trace),"cuStreamSynchronize(gpu.trace)");
+    if (ok && !gpu.direct)
+      ok=cuda_ok(r,cuMemcpyDtoH(job->output,(CUdeviceptr)d.output,pixels*sizeof(BsCamVec4)),"download filtered");
+    pt_elapsed(&r->stamp,"gpu_filter");
+    CUresult pop=cuCtxPopCurrent(&previous);
+    if (ok) ok=cuda_ok(r,pop,"restore CUDA context");
+  }
+  pthread_mutex_unlock(&lock);
+  return ok ? 1 : 0;
 }

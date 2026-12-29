@@ -66,6 +66,9 @@ static const char *geometry_packet(const World *w,RtFrame *f,RtGeometry *g,RtDra
   f->nv=b->packed_nv;
   f->ni=b->ni;
   f->ns=b->ns;
+  f->bank_id=b->id;
+  // Burning canopies append per-frame deformed vertices outside Bank.version.
+  f->bank_version=extra ? 0 : b->version;
   // Active grooms are expanded after the immutable input buffers. Only
   // their live mesh spans refer to triangles, the originals are guide tape.
   static_assert(sizeof(Span)==4*sizeof(uint32_t));

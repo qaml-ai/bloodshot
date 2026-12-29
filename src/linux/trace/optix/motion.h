@@ -13,8 +13,12 @@ static __device__ float3 axis_at(const RtMatrix *m,unsigned i,float t) {
   float3 a=column(m[0],i);
   return a+(column(m[1],i)-a)*t;
 }
-static __device__ void pose_at(RtDraw &o,float time) {
-  if (!o.motion_keys) return;
+struct PoseFrame {
+  float3 x,y,z,origin,dual_x,dual_y,dual_z;
+};
+static __device__ PoseFrame pose_frame(const RtDraw &o,float time) {
+  if (!o.motion_keys)
+    return {xyz(o.x),xyz(o.y),xyz(o.z),xyz(o.origin),xyz(o.dual_x),xyz(o.dual_y),xyz(o.dual_z)};
   // The IAS and shading both interpolate the same matrix keys, including
   // the eight equal segments of moving_instance_trs. Rebuild the inverse
   // transpose after interpolation so nonuniform scale transforms normals.
@@ -24,12 +28,9 @@ static __device__ void pose_at(RtDraw &o,float time) {
   if (k==last) --k;
   const RtMatrix *m=frame.motion+o.motion_offset+k;
   float3 x=axis_at(m,0,u-k),y=axis_at(m,1,u-k),z=axis_at(m,2,u-k);
-  o.x=vec(x); o.y=vec(y); o.z=vec(z); o.origin=vec(axis_at(m,3,u-k));
   float3 a=cross(y,z);
   float inv=1.f/dot(a,x);
-  o.dual_x=vec(a*inv);
-  o.dual_y=vec(cross(z,x)*inv);
-  o.dual_z=vec(cross(x,y)*inv);
+  return {x,y,z,axis_at(m,3,u-k),a*inv,cross(z,x)*inv,cross(x,y)*inv};
 }
 
 // The cloud GAS uses conservative swept boxes. Resolve the shape at ray

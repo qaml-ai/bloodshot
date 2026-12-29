@@ -125,6 +125,26 @@ bool pt_build(Tree *t,const Box *boxes,uint32_t n) {
   return true;
 }
 
+void pt_mesh_bounds(Mesh *mesh,const float *v,const uint32_t *indices) {
+  const Span s=mesh->span;
+  unsigned n=s.length/3;
+  Box box=empty_box();
+  mesh->flat=!(s.count&MotionBit);
+  for (unsigned i=0;i<n;i++) {
+    for (unsigned j=0;j<3;j++) {
+      const float *p=v+8*indices[s.index+3*i+j];
+      box=include(box,load3(p));
+      if (mesh->flat && j) {
+        const float *q=v+8*indices[s.index+3*i];
+        mesh->flat=p[3]==q[3] && p[4]==q[4] && p[5]==q[5];
+      }
+      if (s.count & MotionBit) box=include(box,load3(p+8*(s.count & CountMask)));
+    }
+  }
+  V pad=vmax(rgb(1.e-7f),vmax(vabs(box.min),vabs(box.max))*0x1p-20f);
+  mesh->bounds=(Box){box.min-pad,box.max+pad};
+}
+
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
   const Span s=mesh->span;
   unsigned n=s.length/3;
@@ -146,7 +166,22 @@ bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
   }
   bool ok=pt_build(&mesh->tree,boxes,n);
   free(boxes);
+  if (ok) mesh->bounds=node_box(mesh->tree.nodes[0]);
   return ok;
+}
+
+const char *pt_ensure_bvh(World *w) {
+  if (w->tree.used) return NULL;
+  const Bank *b=w->bank;
+  for (size_t k=0;k<b->ns/4;k++) {
+    Mesh *m=b->meshes+k;
+    if ((b->spans[4*k+1]&GroomBit) || !m->span.length || m->tree.used) continue;
+    if (!pt_mesh(m,b->vertices+8ull*m->span.start,b->indices))
+      return "Scene3D mesh hierarchy allocation failed";
+  }
+  if (w->count && w->boxes && !pt_build(&w->tree,w->boxes,w->count))
+    return "cannot build Scene3D instance hierarchy";
+  return NULL;
 }
 
 // Transform a ray (not its endpoints) into each object's frame. Do not
