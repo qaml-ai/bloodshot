@@ -31,10 +31,11 @@ BLOODSHOT_GPU_INFO=1 BLOODSHOT_TRACE=optix ./target/celadon --stills target/opti
 Override `OPTIX_ROOT` (directory containing `include/optix.h`), `CUDA_HOME`
 (default `/usr/local/cuda`), `OPTIX_ARCH` (default `compute_89`) or `BLOOD_CC`
 (Clang with C23 `#embed`) as needed. Rebuild the module after changing its
-sources or shared ABI. It embeds OptiX-IR and the CUDA à-trous filter PTX,
-so the runtime only needs the module and driver in addition to the usual film
-dependencies. The loader resolves the absolute path once per process, or
-searches the system library path for `libbloodshot_optix.so` if unset.
+sources or shared ABI. It embeds `trace.optixir`, `wf_trace.optixir`,
+`wf_kernels.ptx`, and the CUDA à-trous `filter.ptx`, so the runtime only needs
+the module and driver in addition to the usual film dependencies. The loader
+resolves the absolute path once per process, or searches the system library
+path for `libbloodshot_optix.so` if unset.
 
 ## Selection and coverage
 
@@ -86,6 +87,60 @@ change to the film.
   separate AOV directories when retaining multiple exposures with the same key.
   See the [GB10 performance report](optix-performance.md) for timings and
   profiling.
+* **Staged wavefront path tracing (opt-in)** splits multi-bounce device
+  shading into traversal-only OptiX passes (`wf_trace.optixir`) and compact
+  CUDA shade/compaction/resolve kernels (`wf_kernels.ptx`) over L2-sized 2D
+  screen tiles. Enable with `BLOODSHOT_OPTIX_WAVEFRONT=1` (override tile edge
+  with `BLOODSHOT_OPTIX_WF_TILE=16..256`; auto-sized to GB10's L2 budget by
+  default). Scenes requiring host shading, glass (`ior > 1`), or
+  `SphereCloud3D` automatically fall back to the megakernel. Wavefront
+  preserves per-pixel Sobol/sample reduction order and byte-identical
+  reverse-order replay.
+
+## Open Image Denoise on Linux
+
+Set `BLOODSHOT_DENOISE=oidn` to replace the spatial à-trous passes with
+Intel Open Image Denoise (OIDN) using primary albedo and normal guides
+(when unset, the existing à-trous default is unchanged; OIDN never stacks
+with à-trous, and skips allocating split diffuse/glossy plates when AOVs and
+temporal history are off). The loader uses `dlopen` at runtime, so normal
+Linux builds need no OIDN headers or link dependencies.
+
+| Env var | Values | Default |
+| --- | --- | --- |
+| `BLOODSHOT_DENOISE` | `oidn` or `atrous` | `atrous` (unset) |
+| `BLOODSHOT_OIDN_LIB` | Path to `libOpenImageDenoise.so*` | auto-search (see below) |
+| `BLOODSHOT_OIDN_DEVICE` | `auto`, `cuda`, `cpu` | `auto` (prefers CUDA Driver API, falls back to CPU) |
+| `BLOODSHOT_DENOISE_AUX` | `auto`, `clean`, `prefilter`, `noisy` | `auto` (`prefilter` with lit media, else `clean`) |
+| `BLOODSHOT_DENOISE_QUALITY` | `high`, `balanced`, `fast` | `high` |
+| `BLOODSHOT_DENOISE_F32` | `0`, `1` | `0` (FP16 buffers) |
+
+Auto-discovery checks `~/.local/opt/oidn/lib/libOpenImageDenoise.so.2`,
+`~/.local/opt/oidn/lib/libOpenImageDenoise.so`,
+`~/.local/opt/oidn-2.5.1/lib/libOpenImageDenoise.so.2`,
+`/usr/local/lib/libOpenImageDenoise.so.2`,
+`/usr/lib/{aarch64,x86_64}-linux-gnu/libOpenImageDenoise.so.2`, and
+`libOpenImageDenoise.so.2` via the dynamic linker.
+
+On DGX Spark (Ubuntu 24.04 aarch64, CUDA 13.0, GB10 `sm_121`), OIDN 2.5.1
+was built from `oidn-2.5.1.src.tar.gz` with Intel ISPC 1.30.0 (`aarch64`),
+`libtbb-dev`, and `ninja-build`, adding `121` to the SM lists in
+`devices/cuda/CMakeLists.txt` and configuring:
+
+```sh
+cmake -S oidn-2.5.1 -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local/opt/oidn-2.5.1" \
+  -DISPC_EXECUTABLE="$ISPC_1_30_BIN/ispc" \
+  -DOIDN_DEVICE_CPU=ON -DOIDN_DEVICE_CUDA=ON \
+  -DOIDN_DEVICE_CUDA_API=Driver -DOIDN_APPS=ON
+cmake --build build -j && cmake --install build
+ln -sfn "$HOME/.local/opt/oidn-2.5.1" "$HOME/.local/opt/oidn"
+```
+
+Using `-DOIDN_DEVICE_CUDA_API=Driver` shares the primary CUDA context cleanly
+with OptiX (on GB10 1080p: ~40 ms `high` / ~25 ms `balanced` on CUDA vs
+~730 ms on 20-core Grace CPU). Run `pathtrace_linux_oidn_tests` to verify.
 
 ### Reproducibility and limits
 
@@ -102,10 +157,11 @@ liquid and steam/exhaust simulation. The classic single-domain solver
 differs in feathering, clipping, HDR scaling and volume guides. Solar caustics use visible receivers and
 the Linux photon limit of 8,388,608 per light. Metal's world-space cache
 for indirect and submerged receivers is absent. Existing Linux restrictions
-on temporal reuse with deformed meshes or grooms still apply. Filtering uses
-the Linux spatial à-trous implementation. There is no OptiX AI denoiser or
-multi-GPU scheduling. Forced OptiX reports errors for invalid packets or
-driver failures.
+on temporal reuse with deformed meshes or grooms still apply. Default
+filtering uses the Linux spatial à-trous implementation; optional Open Image
+Denoise (`BLOODSHOT_DENOISE=oidn`) runs on CUDA or CPU when installed. There
+is no OptiX AI denoiser or multi-GPU scheduling. Forced OptiX reports errors
+for invalid packets or driver failures.
 
 ## Celadon on DGX Spark
 

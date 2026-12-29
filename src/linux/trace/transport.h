@@ -176,6 +176,12 @@ void pt_pixel(Exposure *e,unsigned x,unsigned y);
 #ifdef __linux__
 const char *pt_optix(Exposure *e,bool force,bool *active);
 bool pt_optix_filter_plate(Exposure *e,V4 *tmp);
+bool pt_oidn_enabled(void);
+const char *pt_oidn_denoise(Exposure *e,bool prefer_cuda);
+#else
+static inline bool pt_optix_filter_plate(Exposure *e,V4 *tmp) { (void)e; (void)tmp; return false; }
+static inline bool pt_oidn_enabled(void) { return false; }
+static inline const char *pt_oidn_denoise(Exposure *e,bool p) { (void)e; (void)p; return NULL; }
 #endif
 Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);

@@ -10,7 +10,7 @@
 enum { TreeDepth=44, CameraWords=BS_CAM_WORDS, DrawWords=BS_DRAW_WORDS, PriorLimit=BS_CAM_MAX_HISTORY, MotionBit=BS_SPAN_MOVING,
        PaintBit=BS_SPAN_PAINT, GroomBit=BS_SPAN_GROOM, CountMask=BS_SPAN_COUNT_MASK,
        Primary=1, Shadow=2, Indirect=4, NearestShadow=Shadow|256, SkipNullMedium=512,
-       Generic=2, White=4, Wide=8 };
+       Generic=2, White=4, Wide=8, Oidn=16 };
 typedef union {
   float values[DrawWords];
   struct {

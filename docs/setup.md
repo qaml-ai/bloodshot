@@ -107,9 +107,12 @@ blood run tools/linux_proof.blood
   adapters such as Mesa Dozen instead of only `llvmpipe`. It is off by default,
   and non-conformant drivers may have missing or broken features.
 * For NVIDIA hardware ray tracing, build the optional [OptiX module](optix.md)
-  and set `BLOODSHOT_TRACE=optix` to require it. The Vulkan canvas still needs
+  and set `BLOODSHOT_TRACE=optix` to require it (`BLOODSHOT_OPTIX_WAVEFRONT=1`
+  enables the opt-in staged wavefront pipeline). The Vulkan canvas still needs
   wgpu-native. `BLOODSHOT_TRACE=auto` (default, or unset) tries OptiX first for
-  supported `Scene3D` packets when the module is installed.
+  supported `Scene3D` packets when the module is installed. For optional
+  Open Image Denoise (`BLOODSHOT_DENOISE=oidn`, CUDA or CPU), see
+  [Open Image Denoise on Linux](optix.md#open-image-denoise-on-linux).
 * The automatic wgpu route falls back to the CPU path tracer (all `60/60` `BsMatExt` words,
   `Medium3D`/`Vol3D` and analytic `SphereCloud3D`) whenever a scene uses
   `SphereCloud3D`, active `Medium3D` or active `MatExt`. Explicit

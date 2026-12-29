@@ -100,7 +100,7 @@ static __device__ void expose() {
   frame.output[i]=diffuse.resolve(count);
   if (frame.glossy) frame.glossy[i]=glossy.resolve(count);
   if (frame.guide) {
-    if (mixed) { guide.id=miss-1; guide.tint=vec(rgb(1)); }
+    if (mixed) { guide.id=miss-1; if (!frame.keep_tint) guide.tint=vec(rgb(1)); }
     frame.guide[i]=guide;
   }
 }

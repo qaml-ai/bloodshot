@@ -1,0 +1,183 @@
+/// Hermetic Linux integration tests for opt-in OpenImageDenoise (`BLOODSHOT_DENOISE=oidn`).
+/// Verifies default à-trous invariance, clean missing-library diagnostics, CUDA and CPU OIDN
+/// execution (when installed), guide aux modes, quality/f32 knobs, and deterministic replay.
+namespace bloodshot
+
+priv const LINUX_OIDN_W: u32 = 128u32
+priv const LINUX_OIDN_H: u32 = 128u32
+
+priv fn linux_oidn_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let env = std.sys.Env.var("BLOODSHOT_OIDN_LIB") ?? ""
+    if env.len() > 0 && (std.sys.Fs.exists(env) ?? false) { return true }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0 {
+        if std.sys.Fs.exists("$home/.local/opt/oidn/lib/libOpenImageDenoise.so.2") ?? false { return true }
+        if std.sys.Fs.exists("$home/.local/opt/oidn/lib/libOpenImageDenoise.so") ?? false { return true }
+        if std.sys.Fs.exists("$home/.local/opt/oidn-2.5.1/lib/libOpenImageDenoise.so.2") ?? false { return true }
+    }
+    if std.sys.Fs.exists("/usr/local/lib/libOpenImageDenoise.so.2") ?? false { return true }
+    false
+}
+
+priv struct LinuxOidnRole {
+    role: str
+    mode: str = ""
+    lib: str = ""
+    dev: str = ""
+    aux: str = ""
+    quality: str = ""
+    f32_mode: str = ""
+}
+
+priv fn linux_oidn_spawn(exe: str, r: LinuxOidnRole)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_DENOISE", "-u", "BLOODSHOT_OIDN_LIB", "-u", "BLOODSHOT_OIDN_DEVICE",
+        "-u", "BLOODSHOT_DENOISE_AUX", "-u", "BLOODSHOT_DENOISE_QUALITY", "-u", "BLOODSHOT_DENOISE_F32",
+        "BLOODSHOT_LINUX_OIDN_ROLE=${r.role}"
+    ]
+    if r.mode.len() > 0 { cmd.args.push("BLOODSHOT_DENOISE=${r.mode}") }
+    if r.lib.len() > 0 { cmd.args.push("BLOODSHOT_OIDN_LIB=${r.lib}") }
+    if r.dev.len() > 0 { cmd.args.push("BLOODSHOT_OIDN_DEVICE=${r.dev}") }
+    if r.aux.len() > 0 { cmd.args.push("BLOODSHOT_DENOISE_AUX=${r.aux}") }
+    if r.quality.len() > 0 { cmd.args.push("BLOODSHOT_DENOISE_QUALITY=${r.quality}") }
+    if r.f32_mode.len() > 0 { cmd.args.push("BLOODSHOT_DENOISE_F32=${r.f32_mode}") }
+    cmd.args.push(exe.clone())
+    let i = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { cmd.args.push(a); i += 1 }
+            .None => break
+        }
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if out.stderr.len() > 0 && (std.sys.Env.var("BLOODSHOT_GPU_INFO") ?? "").len() > 0 {
+        std.sys.Stdio.eprintln(out.stderr)
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail err(ErrorKind.Host, "linux oidn role ${r.role} failed: ${out.stderr}")
+    }
+}
+
+priv fn linux_oidn_dump(path: str, w: u32, h: u32, spp: u32, passes: u32)
+    needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (g, s) = oidn_scene(spp, passes, 7u64)
+    let px = trace_size(g, s, w, h)?
+    oidn_write_f32s(path, px.view_of())?
+}
+
+priv fn linux_oidn_child(role: str) -> bool needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = "target/linux_oidn_test"
+    if role == "unset" {
+        linux_oidn_dump("$dir/unset_p2.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 2u32)?
+        linux_oidn_dump("$dir/raw_p0.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 0u32)?
+        linux_oidn_dump("$dir/ref64.bin", LINUX_OIDN_W, LINUX_OIDN_H, 64u32, 0u32)?
+        return true
+    }
+    if role == "atrous" { linux_oidn_dump("$dir/atrous_p2.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 2u32)?; return true }
+    if role == "other" { linux_oidn_dump("$dir/other_p2.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 2u32)?; return true }
+    if role == "missing" {
+        let (g, s) = oidn_scene(4u32, 2u32, 7u64)
+        return try {
+            let _ = trace_size(g, s, 32u32, 32u32)?
+            false
+        } catch {
+            Error { detail, .. } => detail.contains("BLOODSHOT_OIDN_LIB") && detail.contains("/nonexistent")
+        }
+    }
+    if role == "oidn" {
+        let (gs, ss) = oidn_scene(4u32, 2u32, 7u64)
+        let small = trace_size(gs, ss, 64u32, 48u32)?
+        for i in 0..small.len() { if !oidn_is_finite(small[i]) { return false } }
+        linux_oidn_dump("$dir/oidn_p2.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 2u32)?
+        linux_oidn_dump("$dir/oidn_p2_reuse.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 2u32)?
+        linux_oidn_dump("$dir/oidn_p0.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 0u32)?
+        return true
+    }
+    if role == "oidn_replay" { linux_oidn_dump("$dir/oidn_p2_replay.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 2u32)?; return true }
+    if role == "oidn_cpu" { linux_oidn_dump("$dir/oidn_cpu.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 0u32)?; return true }
+    if role == "oidn_prefilter" { linux_oidn_dump("$dir/oidn_prefilter.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 0u32)?; return true }
+    if role == "oidn_noisy" { linux_oidn_dump("$dir/oidn_noisy.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 0u32)?; return true }
+    if role == "oidn_bal" { linux_oidn_dump("$dir/oidn_bal.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 0u32)?; return true }
+    if role == "oidn_f32" { linux_oidn_dump("$dir/oidn_f32.bin", LINUX_OIDN_W, LINUX_OIDN_H, 4u32, 0u32)?; return true }
+    false
+}
+
+test "bloodshot.gpu: Linux BLOODSHOT_DENOISE=oidn is opt-in, errors cleanly if missing, and denoises deterministically" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+        let role = std.sys.Env.var("BLOODSHOT_LINUX_OIDN_ROLE") ?? ""
+        if role.len() > 0 {
+            if !linux_oidn_child(role)? { fail err(ErrorKind.Host, "linux oidn child $role returned false") }
+            return
+        }
+        let dir = "target/linux_oidn_test"
+        std.sys.Fs.make_dir_all("target") ?? ()
+        defer { let _ = oidn_rm_dir(dir) }
+        let _ = oidn_rm_dir(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let exe = std.sys.Process.self_path()?
+        let inherited_lib = std.sys.Env.var("BLOODSHOT_OIDN_LIB") ?? ""
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "unset" })?
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "atrous", mode: "atrous" })?
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "other", mode: "bogus_mode" })?
+        linux_oidn_spawn(exe, LinuxOidnRole {
+            role: "missing", mode: "oidn", lib: "/nonexistent/libOpenImageDenoise.so.2"
+        })?
+
+        let b_unset = std.sys.Fs.read("$dir/unset_p2.bin")?
+        let b_atrous = std.sys.Fs.read("$dir/atrous_p2.bin")?
+        let b_other = std.sys.Fs.read("$dir/other_p2.bin")?
+        assert std.bytes.eq(b_unset.view_of(), b_atrous.view_of())
+        assert std.bytes.eq(b_unset.view_of(), b_other.view_of())
+
+        if !linux_oidn_available() { return }
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "oidn", mode: "oidn", lib: inherited_lib.clone() })?
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "oidn_replay", mode: "oidn", lib: inherited_lib.clone() })?
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "oidn_cpu", mode: "oidn", lib: inherited_lib.clone(), dev: "cpu" })?
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "oidn_prefilter", mode: "oidn", lib: inherited_lib.clone(), aux: "prefilter" })?
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "oidn_noisy", mode: "oidn", lib: inherited_lib.clone(), aux: "noisy" })?
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "oidn_bal", mode: "oidn", lib: inherited_lib.clone(), quality: "balanced" })?
+        linux_oidn_spawn(exe, LinuxOidnRole { role: "oidn_f32", mode: "oidn", lib: inherited_lib.clone(), f32_mode: "1" })?
+
+        let ref64 = oidn_read_f32s("$dir/ref64.bin")?
+        let raw = oidn_read_f32s("$dir/raw_p0.bin")?
+        let out_p2 = oidn_read_f32s("$dir/oidn_p2.bin")?
+        let out_p0 = oidn_read_f32s("$dir/oidn_p0.bin")?
+        let out_cpu = oidn_read_f32s("$dir/oidn_cpu.bin")?
+        let out_pre = oidn_read_f32s("$dir/oidn_prefilter.bin")?
+        let out_noisy = oidn_read_f32s("$dir/oidn_noisy.bin")?
+        let out_bal = oidn_read_f32s("$dir/oidn_bal.bin")?
+        let out_f32 = oidn_read_f32s("$dir/oidn_f32.bin")?
+
+        let b_p2 = std.sys.Fs.read("$dir/oidn_p2.bin")?
+        let b_reuse = std.sys.Fs.read("$dir/oidn_p2_reuse.bin")?
+        let b_replay = std.sys.Fs.read("$dir/oidn_p2_replay.bin")?
+        let b_raw = std.sys.Fs.read("$dir/raw_p0.bin")?
+        assert !std.bytes.eq(b_raw.view_of(), b_p2.view_of())
+        // Same-device deterministic replay (in-process cached reuse + fresh process).
+        assert std.bytes.eq(b_p2.view_of(), b_reuse.view_of())
+        assert std.bytes.eq(b_p2.view_of(), b_replay.view_of())
+
+        let s_ref = oidn_stats(ref64.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+        let s_raw = oidn_stats(raw.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+        let s_p2 = oidn_stats(out_p2.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+        let s_p0 = oidn_stats(out_p0.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+        let s_cpu = oidn_stats(out_cpu.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+        let s_pre = oidn_stats(out_pre.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+        let s_noisy = oidn_stats(out_noisy.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+        let s_bal = oidn_stats(out_bal.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+        let s_f32 = oidn_stats(out_f32.view_of(), ref64.view_of(), LINUX_OIDN_W, LINUX_OIDN_H)
+
+        assert s_p2.all_finite && s_p2.non_neg && s_p0.all_finite && s_p0.non_neg
+        assert s_cpu.all_finite && s_cpu.non_neg && s_pre.all_finite && s_pre.non_neg
+        assert s_noisy.all_finite && s_noisy.non_neg && s_bal.all_finite && s_bal.non_neg
+        assert s_f32.all_finite && s_f32.non_neg
+        assert s_p2.hp_rms < s_raw.hp_rms * 0.75 && s_p2.rmse < s_raw.rmse
+        assert s_p0.hp_rms < s_raw.hp_rms * 0.75 && s_p0.rmse < s_raw.rmse
+        assert s_cpu.hp_rms < s_raw.hp_rms * 0.75 && s_cpu.rmse < s_raw.rmse
+        assert std.f64.abs(s_p2.mean_l - s_ref.mean_l) < s_ref.mean_l * 0.08
+    }
+}

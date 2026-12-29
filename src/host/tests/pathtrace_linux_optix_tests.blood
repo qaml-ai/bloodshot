@@ -202,3 +202,202 @@ test "bloodshot.gpu: Linux OptiX guide and volume EXRs preserve the beauty pass"
         }
     }
 }
+
+priv fn wavefront_rigid_scene(spp: u32, passes: u32, adaptive_error: f32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.65, 3))
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.7, 3.4), target: v3(0.0, 0.25, 0.0), focus_distance: 3.4, fov_y_deg: 36.0 },
+        Trace3D {
+            sample_key: .Some(313u64), spp, min_spp: if adaptive_error > 0.0 { 8u32 } else { spp },
+            bounces: 4u32, denoise_passes: passes, adaptive_error,
+            environment: v3(0.08, 0.10, 0.14), zenith: v3(0.22, 0.28, 0.38), dome_power: 1.0,
+        },
+    )
+    s.area_light(panel, v3(2.0, 2.6, 2.2), v3(0.0, 0.2, 0.0), v3(0.0, 1.0, 0.0),
+        1.6, 1.4, v3(18.0, 16.5, 14.5))
+    s.set_light_group(1u8)
+    s.instance(panel, Transform3D.at(v3(0.0, -0.4, 0.0)).pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.32, 0.34, 0.38), roughness: 0.65 })
+    s.instance(ball, Transform3D.at(v3(-0.55, 0.25, 0.0)),
+        Material3D { albedo: v3(0.72, 0.26, 0.18), roughness: 0.32, clearcoat: 0.5, coat_roughness: 0.15 })
+    s.instance(ball, Transform3D.at(v3(0.65, 0.25, -0.25)),
+        Material3D { albedo: v3(0.82, 0.68, 0.34), metallic: 0.85, roughness: 0.24 })
+    (move g, move s)
+}
+
+priv fn wavefront_general_scene(spp: u32) -> (Geometry3D, Scene3D) fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.6, 3))
+    let rgba: Vec<u8> = Vec.filled(64u64, 255u8)
+    for y in 0u32..4u32 {
+        for x in 0u32..4u32 {
+            let o = ((y * 4u32 + x) * 4u32).to_u64()
+            let hi = ((x + y) & 1u32) == 0u32
+            rgba[o] = if hi { 220u8 } else { 48u8 }
+            rgba[o + 1] = if hi { 140u8 } else { 180u8 }
+            rgba[o + 2] = if hi { 64u8 } else { 210u8 }
+        }
+    }
+    let checker = g.image(4u32, 4u32, rgba.view_of())?
+    let s = Scene3D {}
+    s.begin_shutter(
+        Camera3D { eye: v3(0.0, 0.6, 3.3), target: v3(0.0, 0.2, 0.0), focus_distance: 3.3, fov_y_deg: 36.0 },
+        Camera3D { eye: v3(0.04, 0.6, 3.3), target: v3(0.0, 0.2, 0.0), focus_distance: 3.3, fov_y_deg: 36.0 },
+        Trace3D {
+            sample_key: .Some(419u64), spp, bounces: 4u32, denoise_passes: 2u32,
+            environment: v3(0.07, 0.09, 0.13), zenith: v3(0.20, 0.24, 0.34), dome_power: 1.0,
+        },
+    )
+    s.area_light(panel, v3(2.2, 2.5, 2.0), v3(0.0, 0.2, 0.0), v3(0.0, 1.0, 0.0),
+        1.5, 1.5, v3(16.0, 15.0, 14.0))
+    s.instance(panel, Transform3D.at(v3(0.0, -0.4, 0.0)).pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.30, 0.32, 0.36), roughness: 0.60, albedo_map: checker })
+    s.moving_instance(ball, Transform3D.at(v3(-0.35, 0.2, 0.0)), Transform3D.at(v3(-0.25, 0.2, 0.0)),
+        Material3D { albedo: v3(0.76, 0.42, 0.22), metallic: 0.35, roughness: 0.26, clearcoat: 0.7, coat_roughness: 0.14, albedo_map: checker })
+    s.instance(ball, Transform3D.at(v3(0.65, 0.2, -0.2)),
+        Material3D { albedo: v3(0.18, 0.22, 0.30), roughness: 0.30, emissive_map: checker, emission: v3(1.2, 0.8, 0.3) })
+    (move g, move s)
+}
+
+priv fn wavefront_spawn(role: str, extra: [(str, str)]) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let pairs: Vec<(str, str)> = [
+        ("BLOODSHOT_LINUX_WF_ROLE", role.clone()),
+        ("BLOODSHOT_TRACE", "optix"),
+        ("BLOODSHOT_GPU_INFO", "1"),
+        ("VK_DRIVER_FILES", "/nonexistent-bloodshot-icd.json"),
+        ("VK_ICD_FILENAMES", "/nonexistent-bloodshot-icd.json"),
+    ]
+    for (k, v) in extra { pairs.push((k.clone(), v.clone())) }
+    let out = reexec_self_with_env(
+        [
+            "BLOODSHOT_OPTIX_ROLE", "BLOODSHOT_LINUX_AOV_ROLE", "BLOODSHOT_OPTIX_WAVEFRONT",
+            "BLOODSHOT_OPTIX_WF_TILE", "BLOODSHOT_DENOISE", "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV",
+            "BLOODSHOT_LIGHT_TREE", "BLOODSHOT_SPP", "BLOODSHOT_BOUNCES", "BLOODSHOT_ADAPTIVE_ERROR",
+        ],
+        pairs.view_of(),
+    )?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("OptiX wavefront $role failed: ${out.stdout} ${out.stderr}")
+        fail err(ErrorKind.Host, "OptiX wavefront child $role failed")
+    }
+    out.stderr
+}
+
+priv fn wavefront_child(role: str) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = "target/optix_wf"
+    if role == "mega" || role == "wf" {
+        let (gr, sr) = wavefront_rigid_scene(16u32, 2u32, 0.0)
+        let r1 = trace_size(gr, sr, 64u32, 64u32)?
+        oidn_write_f32s("$dir/rigid_$role.bin", r1.view_of())?
+        if role == "wf" {
+            let (gr2, sr2) = wavefront_rigid_scene(16u32, 2u32, 0.0)
+            let r2 = trace_size(gr2, sr2, 64u32, 64u32)?
+            oidn_write_f32s("$dir/rigid_wf_reuse.bin", r2.view_of())?
+        }
+        let (gg, sg) = wavefront_general_scene(16u32)?
+        let g1 = trace_size(gg, sg, 64u32, 64u32)?
+        oidn_write_f32s("$dir/gen_$role.bin", g1.view_of())?
+        let (ga, sa) = wavefront_rigid_scene(24u32, 2u32, 0.05)
+        let a1 = trace_size(ga, sa, 64u32, 64u32)?
+        oidn_write_f32s("$dir/adapt_$role.bin", a1.view_of())?
+        let gl = optix_absorption()?
+        oidn_write_f32s("$dir/glass_$role.bin", gl.view_of())?
+        return
+    }
+    if role == "replay" {
+        let (gr, sr) = wavefront_rigid_scene(16u32, 2u32, 0.0)
+        oidn_write_f32s("$dir/rigid_wf_replay.bin", trace_size(gr, sr, 64u32, 64u32)?.view_of())?
+        let (gg, sg) = wavefront_general_scene(16u32)?
+        oidn_write_f32s("$dir/gen_wf_replay.bin", trace_size(gg, sg, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "aov" {
+        let (gr, sr) = wavefront_rigid_scene(16u32, 0u32, 0.0)
+        let _ = trace_size(gr, sr, 64u32, 64u32)?
+        return
+    }
+    if role == "oidn" {
+        let (g1, s1) = wavefront_rigid_scene(16u32, 2u32, 0.0)
+        oidn_write_f32s("$dir/oidn_wf.bin", trace_size(g1, s1, 64u32, 64u32)?.view_of())?
+        let (g2, s2) = wavefront_rigid_scene(16u32, 2u32, 0.0)
+        oidn_write_f32s("$dir/oidn_wf_reuse.bin", trace_size(g2, s2, 64u32, 64u32)?.view_of())?
+        return
+    }
+    fail err(ErrorKind.Host, "unknown wavefront role $role")
+}
+
+test "bloodshot.gpu: Linux OptiX staged wavefront parity, replay, adaptive, AOV and fallback" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if std.sys.Env.var("BLOODSHOT_LINUX_WF_ROLE") is .Some(role) {
+            wavefront_child(role)?
+            return
+        }
+        if std.sys.Env.var("BLOODSHOT_OPTIX_LIB").is_none() { return }
+        let dir = "target/optix_wf"
+        let _ = linux_aov_remove_dir(dir)
+        std.sys.Fs.make_dir_all("$dir/aov")?
+        defer { let _ = linux_aov_remove_dir(dir) }
+
+        let _ = wavefront_spawn("mega", [])?
+        let wf_log = wavefront_spawn("wf", [("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32")])?
+        let _ = wavefront_spawn("replay", [("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32")])?
+        let aov_log = wavefront_spawn("aov", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_AOV_DIR", "$dir/aov"), ("BLOODSHOT_AOV", "albedo,normal,depth,group1"),
+        ])?
+        assert wf_log.contains("device shading (rigid)+wavefront")
+        assert wf_log.contains("device shading+wavefront")
+        // 2 rigid + 1 general + 1 adaptive = 4 wavefront calls; 5th (glass) falls back to megakernel.
+        assert linux_aov_count_substr(wf_log, "+wavefront") == 4
+        assert linux_aov_count_substr(wf_log, "device shading") == 5
+        assert aov_log.contains("device shading (rigid)+wavefront")
+
+        let rigid_m = oidn_read_f32s("$dir/rigid_mega.bin")?
+        let rigid_w = oidn_read_f32s("$dir/rigid_wf.bin")?
+        let rigid_reuse = oidn_read_f32s("$dir/rigid_wf_reuse.bin")?
+        let rigid_rep = oidn_read_f32s("$dir/rigid_wf_replay.bin")?
+        let gen_m = oidn_read_f32s("$dir/gen_mega.bin")?
+        let gen_w = oidn_read_f32s("$dir/gen_wf.bin")?
+        let gen_rep = oidn_read_f32s("$dir/gen_wf_replay.bin")?
+        let adapt_m = oidn_read_f32s("$dir/adapt_mega.bin")?
+        let adapt_w = oidn_read_f32s("$dir/adapt_wf.bin")?
+        let glass_m = oidn_read_f32s("$dir/glass_mega.bin")?
+        let glass_w = oidn_read_f32s("$dir/glass_wf.bin")?
+
+        assert linux_light_tree_bits_eq(rigid_w.view_of(), rigid_reuse.view_of())
+        assert linux_light_tree_bits_eq(rigid_w.view_of(), rigid_rep.view_of())
+        assert linux_light_tree_bits_eq(gen_w.view_of(), gen_rep.view_of())
+        assert linux_light_tree_bits_eq(glass_m.view_of(), glass_w.view_of())
+
+        let sr = oidn_stats(rigid_w.view_of(), rigid_m.view_of(), 64u32, 64u32)
+        let sg = oidn_stats(gen_w.view_of(), gen_m.view_of(), 64u32, 64u32)
+        let sa = oidn_stats(adapt_w.view_of(), adapt_m.view_of(), 64u32, 64u32)
+        assert sr.all_finite && sr.non_neg && sr.rmse < 0.005
+        assert sg.all_finite && sg.non_neg && sg.rmse < 0.02
+        assert sa.all_finite && sa.non_neg && sa.rmse < 0.01
+
+        let albedo = decode_exr_rgba("$dir/aov/f313_albedo.exr")?
+        let group1 = decode_exr_rgba("$dir/aov/f313_group1.exr")?
+        assert albedo.rgba.len() == 64u64 * 64u64 * 4u64
+        assert linux_light_tree_mean_luma(group1.rgba.view_of()) > 0.02
+
+        if linux_oidn_available() {
+            let oidn_log = wavefront_spawn("oidn", [
+                ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+                ("BLOODSHOT_DENOISE", "oidn"),
+            ])?
+            assert oidn_log.contains("device shading (rigid)+wavefront") && oidn_log.contains("trace: oidn")
+            let o1 = oidn_read_f32s("$dir/oidn_wf.bin")?
+            let o2 = oidn_read_f32s("$dir/oidn_wf_reuse.bin")?
+            assert linux_light_tree_bits_eq(o1.view_of(), o2.view_of())
+            let so = oidn_stats(o1.view_of(), rigid_m.view_of(), 64u32, 64u32)
+            assert so.all_finite && so.non_neg && so.mean_l > 0.02
+        }
+    }
+}

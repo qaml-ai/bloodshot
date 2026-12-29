@@ -585,7 +585,7 @@ static inline __attribute__((always_inline)) void pixels(Exposure *e,unsigned y,
         mixed|=e->guide[pixel].id!=guide.id; guide=e->guide[pixel];
         if (!mixed && !(guide.second>0) && sec>0) guide.second=sec;
       }
-      if (mixed) { guide.id=Mixed; guide.tint=rgb(1); }
+      if (mixed) { guide.id=Mixed; if (!(e->control&Oidn)) guide.tint=rgb(1); }
       e->guide[pixel]=guide;
     }
   }
@@ -656,8 +656,11 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   PtAov aov={0};
   if (!error) error=pt_aov_begin(&aov,(unsigned)c[BS_CAM_DENOISE_PASSES],w,h);
   if (error) goto done;
+  bool use_oidn=pt_oidn_enabled();
   bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0;
-  bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT];
+  bool need_split=need_denoise && (!use_oidn || c[BS_CAM_HISTORY_COUNT]!=0 || (aov.mask&PtAovDefault)!=0);
+  bool filter_here=use_oidn || (need_denoise && !c[BS_CAM_HISTORY_COUNT]);
+  if (use_oidn) e.control|=Oidn;
   bool need_guide=filter_here || s->reveal.mode!=0u || (aov.mask&PtAovGuides)!=0;
   bool need_media=(aov.mask&PtAovMedia)!=0;
   bool need_matte=(aov.mask&PtAovMatte)!=0;
@@ -672,7 +675,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
       if (pg) ps->guide=pg;
       e.guide=pg;
     }
-    if (need_denoise) {
+    if (need_split) {
       void *pg=plate_grow(ps->glossy,&ps->glossy_cap,sizeof(V4)*n);
       if (pg) ps->glossy=pg;
       e.glossy=pg;
@@ -683,12 +686,12 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   } else {
     e.output=malloc(sizeof(V4)*n);
     if (need_guide) e.guide=malloc(sizeof(Guide)*n);
-    if (need_denoise) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
+    if (need_split) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
   }
   if (need_media) e.media=malloc(sizeof(PtMedia)*n);
   if (need_matte) e.matte=malloc(sizeof(V)*n);
   if (need_groups) e.groups=malloc(sizeof(PtLightGroups)*n);
-  if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_matte && !e.matte) || (need_groups && !e.groups) || (need_denoise && (!e.glossy || !tmp))) {
+  if (!e.output || (need_guide && !e.guide) || (need_media && !e.media) || (need_matte && !e.matte) || (need_groups && !e.groups) || (need_split && (!e.glossy || !tmp))) {
     error="Scene3D plate allocation failed"; goto done;
   }
   for (unsigned j=0;j<world.count+world.sphere_clouds;j++) {
@@ -702,7 +705,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   e.lens=pt_lens(&world,0);
   plate_resolve_roi(&e,&world,c);
   e.filter_tmp=tmp;
-  e.allow_gpu_filter=filter_here && !(aov.mask&PtAovDefault) && !e.cropped;
+  e.allow_gpu_filter=!use_oidn && filter_here && !(aov.mask&PtAovDefault) && !e.cropped;
   pt_elapsed(&stamp,"world");
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
@@ -710,10 +713,8 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   pt_elapsed(&stamp,"transport_total");
   if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
   if (filter_here && !e.filtered) {
-#ifdef __linux__
-    if (!s->optix || !pt_optix_filter_plate(&e,tmp))
-#endif
-      pt_filter(&e,tmp);
+    if (use_oidn) { if ((error=pt_oidn_denoise(&e,s->optix))) goto done; }
+    else if (!s->optix || !pt_optix_filter_plate(&e,tmp)) pt_filter(&e,tmp);
   }
   pt_elapsed(&stamp,"guides_filter");
   if ((error=pt_photons(&e))) goto done;

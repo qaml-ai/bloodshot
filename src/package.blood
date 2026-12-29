@@ -21,6 +21,7 @@ Package {
                 "linux/trace/gpu/dispatch.c", "linux/trace/gpu/packet.c", "linux/trace/gpu/pages.c",
                 "linux/trace/gpu/plume.c",
                 "linux/trace/optix/backend.c",
+                "linux/trace/oidn.c",
                 "linux/trace/air.c",
                 "linux/trace/aov.c",
                 "linux/trace/bsdf.c",

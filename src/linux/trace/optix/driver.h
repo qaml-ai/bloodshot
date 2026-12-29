@@ -498,8 +498,11 @@ static bool run_gpu_filter(Request *r,const RtFrame *f,const RtLaunch *d) {
   return true;
 }
 
-static bool launch(Request *r,const RtFrame *f,bool *did_filter) {
+#include "wavefront.h"
+
+static bool launch(Request *r,const RtFrame *f,bool *did_filter,bool *did_wf) {
   *did_filter=false;
+  *did_wf=false;
   Resident *s=&gpu.scene;
   const RtLaunch *h=&f->launch;
   RtLaunch d=*h;
@@ -575,10 +578,16 @@ static bool launch(Request *r,const RtFrame *f,bool *did_filter) {
     if (h->groups) NAMED(groups,groups_buf,NULL,8*pixels*sizeof(BsCamVec4),0);
   }
 #undef NAMED
-  if (!upload_named(r,&s->params_buf,&d,sizeof d,gpu.trace)) return false;
+  bool use_wf=wf_eligible(f);
+  if (!use_wf && !upload_named(r,&s->params_buf,&d,sizeof d,gpu.trace)) return false;
   CUDA(cuStreamWaitEvent(gpu.trace,gpu.ready,0));
   pt_elapsed(&r->stamp,"upload");
-  OPTIX(optixLaunch(r->pass->pipeline,gpu.trace,s->params_buf.ptr,sizeof d,&r->pass->sbt,d.width,d.height,1));
+  if (use_wf) {
+    if (!wf_run(r,&d,r->pass==&gpu.rigid)) return false;
+    *did_wf=true;
+  } else {
+    OPTIX(optixLaunch(r->pass->pipeline,gpu.trace,s->params_buf.ptr,sizeof d,&r->pass->sbt,d.width,d.height,1));
+  }
   if (do_filter) {
     if (r->stamp) {
       CUDA(cuStreamSynchronize(gpu.trace));
@@ -611,13 +620,16 @@ int pt_optix_render(uint64_t abi,const RtFrame *f,char *message,size_t capacity)
   message[0]=0;
   Request request={.message=message,.capacity=capacity,.stamp=pt_timer()};
   Request *r=&request;
-  bool ok=false,did_filter=false;
+  bool ok=false,did_filter=false,did_wf=false;
   pthread_mutex_lock(&lock);
   if (push_context(r)) {
     CUcontext previous;
     r->pass=rigid_scene(f) ? &gpu.rigid : &gpu.general;
-    if (!r->pass->pipeline && !pipeline(r)) {
+    bool need_mega=!wf_eligible(f);
+    bool init_ok=need_mega ? (r->pass->pipeline || pipeline(r)) : (gpu.context || initialize(r));
+    if (!init_ok) {
       release_scene(&gpu.scene);
+      wf_teardown();
       if (gpu.filter_mod) cuModuleUnload(gpu.filter_mod);
       if (gpu.ready) cuEventDestroy(gpu.ready);
       if (gpu.trace) cuStreamDestroy(gpu.trace);
@@ -631,7 +643,7 @@ int pt_optix_render(uint64_t abi,const RtFrame *f,char *message,size_t capacity)
       gpu=(Driver){0};
     } else {
       pt_elapsed(&r->stamp,"pipeline");
-      ok=launch(r,f,&did_filter);
+      ok=launch(r,f,&did_filter,&did_wf);
       if (!ok) {
         // Never let a partial upload or build become the next cache hit.
         cuStreamSynchronize(gpu.build);
@@ -644,7 +656,7 @@ int pt_optix_render(uint64_t abi,const RtFrame *f,char *message,size_t capacity)
           gpu.name,OPTIX_VERSION,(unsigned long long)r->rays);
       else if (ok) snprintf(message,capacity,"%s, OptiX %d, device shading%s%s%s",gpu.name,OPTIX_VERSION,
                             r->pass==&gpu.rigid ? " (rigid)" : "",
-                            ser_mode() ? "+SER" : "",
+                            did_wf ? "+wavefront" : (ser_mode() ? "+SER" : ""),
                             did_filter ? "+gpu-filter" : "");
     }
   }

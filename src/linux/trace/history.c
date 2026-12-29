@@ -95,7 +95,10 @@ static const char *record(Scene *s,History *h,Exposure e,V4 *tmp,Slot *slot,bool
   if (has_groups) *has_groups=e.has_groups;
   // A tight spatial prefilter of this exposure only. Filtering the blend
   // instead can leak stale illumination into a newly uncovered pixel.
-  pt_filter(&e,tmp);
+  if (!pt_oidn_enabled()) pt_filter(&e,tmp);
+  else if (e.has_glossy && e.glossy) {
+    for (size_t j=0;j<n;j++) slot->raw[j]+=e.glossy[j];
+  }
   for (size_t j=0;j<n;j++) {
     V4 v=slot->raw[j];
     if (!finite3(v.xyz) || !isfinite(v.w)) { discard(slot); return "non-finite Scene3D history"; }

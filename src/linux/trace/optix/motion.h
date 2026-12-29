@@ -33,6 +33,7 @@ static __device__ PoseFrame pose_frame(const RtDraw &o,float time) {
   return {x,y,z,axis_at(m,3,u-k),a*inv,cross(z,x)*inv,cross(x,y)*inv};
 }
 
+#ifndef BS_WAVEFRONT_CUDA
 // The cloud GAS uses conservative swept boxes. Resolve the shape at ray
 // time, returning the same global primitive index as pt_spheres_hit. Tint,
 // UV orientation and normals stay with the CPU surface evaluator.
@@ -71,3 +72,4 @@ extern "C" __global__ void __closesthit__sphere() {
   optixSetPayload_3(0);
   optixSetPayload_4(__float_as_uint(optixGetRayTmax()));
 }
+#endif

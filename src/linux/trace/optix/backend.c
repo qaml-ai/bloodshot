@@ -148,7 +148,7 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
   size_t bytes;
   RtFrame f={.nv=b->nv,.ni=b->ni,.ns=b->ns,.launch={
     .width=e->width,.height=e->height,.count=w->count,.lights=w->light_count,
-    .white=(e->control&White)!=0,.finite_suns=finite_suns,
+    .white=(e->control&White)!=0,.finite_suns=finite_suns,.keep_tint=(e->control&Oidn)!=0,
     .vertices=b->vertices,.indices=b->indices,.spans=b->spans,.draws=draws,
     .sobol=&pt_sobol[0][0],.energy=pt_energy(&bytes),.backdrop=(const void *)e->backdrop,
     .media=(void *)e->media,.matte=(void *)e->matte,.groups=(void *)e->groups,

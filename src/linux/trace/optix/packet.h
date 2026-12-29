@@ -62,7 +62,7 @@ typedef struct {
   BsCamVec4 *output,*glossy;
   RtGuide *guide;
   BsCamVec4 *media,*matte,*groups; // three, one and eight vectors per pixel
-  uint32_t width,height,count,lights,white,finite_suns,use_ser;
+  uint32_t width,height,count,lights,white,finite_suns,use_ser,keep_tint;
   uint32_t sky_width,sky_height;
   float sky_pick;
   const RtMatrix *motion;
@@ -98,6 +98,6 @@ typedef struct {
 } RtFrame;
 
 // Bump when changing a field's meaning even if sizeof stays the same.
-#define BS_OPTIX_ABI ((6ull<<48) | (sizeof(RtFrame)<<24) | (sizeof(RtDraw)<<8) | sizeof(RtGuide))
+#define BS_OPTIX_ABI ((7ull<<48) | (sizeof(RtFrame)<<24) | (sizeof(RtDraw)<<8) | sizeof(RtGuide))
 typedef int RtRender(uint64_t abi,const RtFrame *frame,char *message,size_t capacity);
 typedef int RtFilter(uint64_t abi,const RtFilterJob *job,char *message,size_t capacity);

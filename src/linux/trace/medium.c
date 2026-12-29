@@ -633,4 +633,5 @@ Ray pt_cross_null_medium(const World *w, Hit h, Ray r, uint32_t mask, float time
 
 #include "medium_walk.h"
 
+bool pt_mediums_lit(const struct PtMediums *m) { return m && m->lit; }
 #pragma GCC visibility pop

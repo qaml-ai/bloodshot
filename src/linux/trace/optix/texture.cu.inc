@@ -71,6 +71,7 @@ static __device__ MapFace map_face(const RtDraw &o,unsigned tri,float2 bary) {
 // Payload 1 holds the CPU's per-sample coverage seed until closest-hit
 // replaces it with the primitive ID. Repeated any-hit invocations and
 // visitation order never advance a random stream (see ../bvh.c).
+#ifndef BS_WAVEFRONT_CUDA
 extern "C" __global__ void __anyhit__coverage() {
   unsigned id=optixGetInstanceId(),tri=optixGetPrimitiveIndex();
   const RtDraw &o=frame.draws[id];
@@ -89,6 +90,7 @@ extern "C" __global__ void __anyhit__coverage() {
   unsigned bits=hash32(key^hash32(id+0x1cc3u)^hash32(tri+0x2351u));
   if (alpha<=((bits>>9)+.5f)*0x1p-23f) optixIgnoreIntersection();
 }
+#endif
 
 struct MapUV { float2 st,dx,dy; };
 static __device__ float3 map_edge(const PoseFrame &pf,float3 e) {

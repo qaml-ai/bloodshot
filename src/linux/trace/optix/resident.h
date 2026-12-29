@@ -27,6 +27,9 @@ typedef struct {
   // Named per-frame buffers so toggling optional passes never shifts slots.
   Allocation draws_buf,motion_buf,backdrop_buf,rays_buf,hits_buf,params_buf;
   Allocation out_buf,glossy_buf,guide_buf,media_buf,matte_buf,groups_buf,filter_tmp_buf;
+  Allocation wf_arena,wf_tparams;
+  uint32_t wf_tile_cap,wf_wave_cap;
+  bool wf_has_groups;
 } Resident;
 
 static bool matches(Snapshot s,const void *p,size_t bytes) {
@@ -83,6 +86,8 @@ static void release_scene(Resident *s) {
   drop_alloc(&s->matte_buf);
   drop_alloc(&s->groups_buf);
   drop_alloc(&s->filter_tmp_buf);
+  drop_alloc(&s->wf_arena);
+  drop_alloc(&s->wf_tparams);
   if (s->compact_size) cuMemFree(s->compact_size);
   if (s->sobol) cuMemFree(s->sobol);
   if (s->energy) cuMemFree(s->energy);

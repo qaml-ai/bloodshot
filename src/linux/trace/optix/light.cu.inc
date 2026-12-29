@@ -200,9 +200,15 @@ static __device__ float3 point_light(const RtDraw &o,float3 p,float a,float v,fl
   }
   return xyz(o.emit)*(beam/(d2+o.cone.z))*gain;
 }
-template<bool rigid>
-static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net,unsigned key,
-                                 bool last,float3 &diffuse,unsigned &group,unsigned coverage,float time) {
+struct DirectSample {
+  float3 wi,rad,diff;
+  float end;
+  unsigned group;
+  bool ok;
+};
+static __device__ DirectSample direct_propose(const Surface &s,const Bsdf &b,float3 wo,
+                                              Net net,unsigned key,bool last) {
+  DirectSample out={};
   float a=net.draw(key+5),v=net.draw(key+6),pick=net.draw(key+7);
   float3 wi,emission;
   float pdf,end=FLT_MAX,specular=1;
@@ -210,7 +216,7 @@ static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net
   if (pick<frame.sky_pick || frame.sky_pick==1) {
     emission=dome(a,v,wi,pdf);
   } else {
-    if (!frame.lights) return rgb(0);
+    if (!frame.lights) return out;
     unsigned left=0,right=frame.lights-1;
     float u=(pick-frame.sky_pick)/(1-frame.sky_pick);
     while (left<right) {
@@ -218,7 +224,7 @@ static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net
       if (frame.draws[frame.draws[mid].light].cdf>u) right=mid; else left=mid+1;
     }
     const RtDraw &o=frame.draws[frame.draws[left].light];
-    group=o.group;
+    out.group=o.group;
     emission=xyz(o.emit);
     pdf=(1-frame.sky_pick)*o.pmf;
     if (o.kind==BS_DRAW_DIRECTIONAL) {
@@ -234,28 +240,43 @@ static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net
       }
     } else if (o.kind==BS_DRAW_POINT_LIGHT) {
       emission=point_light(o,s.p,a,v,wi,end);
-      if (!(end>0.f)) return rgb(0.f);
+      if (!(end>0.f)) return out;
       specular=o.specular;
       delta=true;
     } else {
       float density=1.f;
       float3 at=panel_sample(o,s.p,a,v,density),d=at-s.p;
       end=sqrtf(dot(d,d));
-      if (end<1.e-8f) return rgb(0);
+      if (end<1.e-8f) return out;
       wi=d/end;
-      if (o.one_sided && dot(wi,xyz(o.z))>=0) return rgb(0);
+      if (o.one_sided && dot(wi,xyz(o.z))>=0) return out;
       emission=panel_emission(o,at,-wi);
       pdf=density*panel_area_pdf(o,wi,end);
       delta=!o.mask;
       specular=o.specular;
     }
   }
-  if (!(pdf>0) || dot(wi,s.g)<=0 || dot(wi,s.n)<=0 || !visible<rigid>(s.p,wi,end,coverage,time))
-    return rgb(0);
+  if (!(pdf>0) || dot(wi,s.g)<=0 || dot(wi,s.n)<=0) return out;
   float other;
-  float3 response=evaluate(b,s.n,wo,wi,&other,&diffuse);
-  if (specular!=1) response=diffuse+(response-diffuse)*specular;
+  float3 diff;
+  float3 response=evaluate(b,s.n,wo,wi,&other,&diff);
+  if (specular!=1) response=diff+(response-diff)*specular;
   float3 flux=emission*((last || delta ? 1.f : mis(pdf,other))/pdf);
-  diffuse=diffuse*flux;
-  return response*flux;
+  float3 rad=response*flux;
+  if (!(peak(rad)>0.f)) return out;
+  out.wi=wi;
+  out.rad=rad;
+  out.diff=diff*flux;
+  out.end=end;
+  out.ok=true;
+  return out;
+}
+template<bool rigid>
+static __device__ float3 direct(const Surface &s,const Bsdf &b,float3 wo,Net net,unsigned key,
+                                 bool last,float3 &diffuse,unsigned &group,unsigned coverage,float time) {
+  DirectSample ds=direct_propose(s,b,wo,net,key,last);
+  group=ds.group;
+  if (!ds.ok || !visible<rigid>(s.p,ds.wi,ds.end,coverage,time)) return rgb(0);
+  diffuse=ds.diff;
+  return ds.rad;
 }

@@ -54,4 +54,5 @@ int pt_walk_analytic_media(const World *w, float seg_end, float time, Net n, uns
                            float fg, bool first_surf, bool terminal, PtMedPath *mp);
 V pt_visibility_med(const World *w, V p, V d, float length, float time, float start,
                     unsigned ignore, uint32_t within, uint32_t seed, bool *skipped);
+bool pt_mediums_lit(const struct PtMediums *m);
 #pragma GCC visibility pop
