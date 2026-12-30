@@ -8,8 +8,40 @@ enum {
   WfCounterActive = 0,
   WfCounterNext = 1,
   WfCounterShadow = 2,
+  WfCounterActivePix = 3,
   WfCounterTotal = 4,
 };
+
+enum {
+  WfFlagWarpAlloc = 1u,
+  WfFlagSorted = 2u,
+  WfFlagRestir = 4u,
+  WfFlagGuide = 8u,
+  WfFlagCompact = 16u,
+};
+
+// Compact 32-byte per-pixel direct-light reservoir for GPU ReSTIR-DI.
+typedef struct {
+  float ua, uv, upick, w;      // selected light proposal coords + UCW
+  float phat, z;
+  uint32_t m_id;               // low 8 bits = M (capped <= 24), high 24 bits = draw id
+  uint32_t n_pack;             // oct-encoded normal (2 x int16)
+} WfReservoir;
+
+// Parameters for GPU analytic 3D motion-vector temporal accumulation / TAAU.
+typedef struct {
+  BsCamera cur_cam, prev_cam;
+  const RtDraw *cur_draws, *prev_draws;
+  const BsCamVec4 *prev_out;
+  const RtGuide *cur_guide, *prev_guide;
+  const uint16_t *prev_hist;
+  BsCamVec4 *cur_out, *save_out;
+  uint16_t *cur_hist;
+  uint32_t width, height, draw_count, prev_draw_count;
+  float min_alpha, gamma;
+} WfTemporalParams;
+
+enum { WfGuideCells = 4096, WfGuideBins = 8 };
 
 // Compact 24-byte per-sample primary guide (normal+rough and tint stored in FP16;
 // depth-1 bounce distance lives in a separate 4-byte path_second array).
@@ -63,6 +95,16 @@ typedef struct {
   // Per-tile pixel accumulator (used only in multi-batch / adaptive mode):
   WfPixel *pix;
   BsCamVec4 *pix_groups;
+  // Experimental hit/ray sorting, compacting adaptive, ReSTIR-DI & path-guide state:
+  uint32_t *sort_idx;
+  uint32_t *sort_bins;
+  uint32_t *active_lp;
+  WfReservoir *cur_res;
+  const WfReservoir *prev_res;
+  const float *guide_read;
+  float *guide_write;
+  float guide_cell;
+  uint32_t wf_flags;
 } WfQueues;
 
 // Slim launch params for the OptiX traversal module.
@@ -77,5 +119,6 @@ typedef struct {
   WfQueues q;
   uint32_t width, height, white;
   uint32_t tile_x, tile_y, tw, th, sample_base;
-  uint32_t depth, cur_buf, has_groups, has_glossy, check_conv;
+  uint32_t depth, cur_buf, has_groups, has_glossy, check_conv, use_ray_sort, use_compact;
+  float jitter_x, jitter_y;
 } WfTraceParams;

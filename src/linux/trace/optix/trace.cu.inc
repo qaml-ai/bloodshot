@@ -53,8 +53,20 @@ static __device__ Hit intersect(Ray ray,unsigned mask,unsigned coverage,float ti
     optixTraverse(frame.tree,ray.o,ray.d,0.f,FLT_MAX,0.f,mask,
                   OPTIX_RAY_FLAG_DISABLE_ANYHIT,0,1,0);
     if (reorder && frame.use_ser) {
-      unsigned hint=optixHitObjectIsHit() ? (optixHitObjectGetInstanceId()&15u) : 15u;
-      optixReorder(hint,4u);
+      unsigned hint=15u,bits=4u;
+      if (frame.use_ser==3u) {
+        bits=6u;
+        if (!optixHitObjectIsHit()) hint=0u;
+        else {
+          unsigned hid=optixHitObjectGetInstanceId();
+          const RtDraw &o=frame.draws[hid];
+          unsigned cls=o.kind ? 1u : (o.maps.albedo|o.maps.normal|o.maps.roughness|o.maps.metal_rough) ? 3u : 2u;
+          hint=(cls<<4u)|(hid&15u);
+        }
+      } else {
+        hint=optixHitObjectIsHit() ? (optixHitObjectGetInstanceId()&15u) : 15u;
+      }
+      optixReorder(hint,bits);
     }
     if (!optixHitObjectIsHit()) return {miss,miss,0.f,0.f,0.f};
     float2 uv=optixHitObjectGetTriangleBarycentrics();
@@ -65,8 +77,20 @@ static __device__ Hit intersect(Ray ray,unsigned mask,unsigned coverage,float ti
     optixTraverse(frame.tree,ray.o,ray.d,0.f,FLT_MAX,time,mask,OPTIX_RAY_FLAG_NONE,
                   0,1,0,id,tri,u,v,t);
     if (reorder && frame.use_ser) {
-      unsigned hint=optixHitObjectIsHit() ? (optixHitObjectGetInstanceId()&15u) : 15u;
-      optixReorder(hint,4u);
+      unsigned hint=15u,bits=4u;
+      if (frame.use_ser==3u) {
+        bits=6u;
+        if (!optixHitObjectIsHit()) hint=0u;
+        else {
+          unsigned hid=optixHitObjectGetInstanceId();
+          const RtDraw &o=frame.draws[hid];
+          unsigned cls=o.kind ? 1u : (o.maps.albedo|o.maps.normal|o.maps.roughness|o.maps.metal_rough) ? 3u : 2u;
+          hint=(cls<<4u)|(hid&15u);
+        }
+      } else {
+        hint=optixHitObjectIsHit() ? (optixHitObjectGetInstanceId()&15u) : 15u;
+      }
+      optixReorder(hint,bits);
     }
     optixInvoke(id,tri,u,v,t);
     return {id,tri,__uint_as_float(u),__uint_as_float(v),__uint_as_float(t)};
@@ -188,7 +212,8 @@ static __device__ Sample path(Ray ray,float3 forward,unsigned pixel,Net net,BsCa
   float pdf=0,width=0,spread=rigid ? 0.f : 2*frame.camera.eye.w/frame.height;
   for (unsigned depth=0;depth<=limit;depth++) {
     unsigned key=12*depth;
-    bool do_ser=frame.use_ser==1u || (frame.use_ser==2u && depth>0u);
+    unsigned sf=frame.ser_freq ? frame.ser_freq : 1u;
+    bool do_ser=frame.use_ser==1u || ((frame.use_ser==2u || frame.use_ser==3u) && depth>0u && ((depth-1u)%sf)==0u);
     Hit hit=intersect<rigid>(ray,rigid ? (depth ? 4u : 1u) : glass.mask,coverage,time,do_ser);
     if (hit.id==miss) {
       float3 sky=weight*escaped(ray.d,pdf,pixel,depth==0,depth==limit,groups,weight);

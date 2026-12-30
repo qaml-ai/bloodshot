@@ -125,6 +125,13 @@ static __device__ __noinline__ float3 map_sample(unsigned binding,bool color,Map
   const RtImage &im=frame.images[rt_image_index(binding,color)];
   unsigned mode=binding>>BS_MAP_BIND_SHIFT;
   if (im.levels==1) return texel_at(im,0,0);
+  if (im.tex && mode==0u) {
+    if (!isfinite(uv.st.x) || !isfinite(uv.st.y) || !isfinite(uv.dx.x) || !isfinite(uv.dx.y) ||
+        !isfinite(uv.dy.x) || !isfinite(uv.dy.y))
+      return texel_at(im,im.levels-1,0);
+    float4 t=tex2DGrad<float4>(im.tex,uv.st.x,uv.st.y,uv.dx,uv.dy);
+    return make_float3(t.x,t.y,t.z);
+  }
   float ax=uv.dx.x*im.width,ay=uv.dx.y*im.height,bx=uv.dy.x*im.width,by=uv.dy.y*im.height;
   float xx=ax*ax+bx*bx,xy=ax*ay+bx*by,yy=ay*ay+by*by;
   float d=sqrtf((xx-yy)*(xx-yy)+4*xy*xy),large=.5f*(xx+yy+d);

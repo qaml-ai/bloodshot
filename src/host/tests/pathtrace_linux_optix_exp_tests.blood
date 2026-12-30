@@ -1,0 +1,208 @@
+/// Linux OptiX experimental wavefront and megakernel features: multi-stream
+/// tile execution, depth-selective hit sorting, warp queue allocation,
+/// hardware texture filtering, 2-pass compacting adaptive sampling, ReSTIR-DI,
+/// linear HDR temporal accumulation, spatial-hash path guiding, and
+/// bounce-strided material-class SER.
+namespace bloodshot
+
+priv fn experiment_moving_frame(panel: MeshId, ball: MeshId, spp: u32, shift: f32, key: u64) -> Scene3D {
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(shift * 0.4, 0.7, 3.4), target: v3(0.0, 0.25, 0.0), focus_distance: 3.4, fov_y_deg: 36.0 },
+        Trace3D {
+            sample_key: .Some(key), spp, min_spp: spp,
+            bounces: 4u32, denoise_passes: 2u32, adaptive_error: 0.0,
+            environment: v3(0.08, 0.10, 0.14), zenith: v3(0.22, 0.28, 0.38), dome_power: 1.0,
+        },
+    )
+    s.area_light(panel, v3(2.0, 2.6, 2.2), v3(0.0, 0.2, 0.0), v3(0.0, 1.0, 0.0),
+        1.6, 1.4, v3(18.0, 16.5, 14.5))
+    s.instance(panel, Transform3D.at(v3(0.0, -0.4, 0.0)).pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.32, 0.34, 0.38), roughness: 0.65 })
+    s.instance(ball, Transform3D.at(v3(-0.55 + shift, 0.25, 0.0)),
+        Material3D { albedo: v3(0.72, 0.26, 0.18), roughness: 0.32, clearcoat: 0.5, coat_roughness: 0.15 })
+    s.instance(ball, Transform3D.at(v3(0.65, 0.25, -0.25)),
+        Material3D { albedo: v3(0.82, 0.68, 0.34), metallic: 0.85, roughness: 0.24 })
+    s
+}
+
+priv fn experiment_spawn(role: str, extra: [(str, str)]) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let pairs: Vec<(str, str)> = [
+        ("BLOODSHOT_LINUX_EXP_ROLE", role.clone()),
+        ("BLOODSHOT_TRACE", "optix"),
+        ("BLOODSHOT_GPU_INFO", "1"),
+        ("VK_DRIVER_FILES", "/nonexistent-bloodshot-icd.json"),
+        ("VK_ICD_FILENAMES", "/nonexistent-bloodshot-icd.json"),
+    ]
+    for (k, v) in extra { pairs.push((k.clone(), v.clone())) }
+    let out = reexec_self_with_env(
+        [
+            "BLOODSHOT_OPTIX_ROLE", "BLOODSHOT_LINUX_AOV_ROLE", "BLOODSHOT_LINUX_WF_ROLE",
+            "BLOODSHOT_OPTIX_WAVEFRONT", "BLOODSHOT_OPTIX_WF_TILE", "BLOODSHOT_OPTIX_WF_STREAMS",
+            "BLOODSHOT_OPTIX_WF_SORT", "BLOODSHOT_OPTIX_WF_WARP_ALLOC", "BLOODSHOT_OPTIX_HW_TEX",
+            "BLOODSHOT_OPTIX_ADAPTIVE_COMPACT", "BLOODSHOT_OPTIX_COMPACT_TOL",
+            "BLOODSHOT_OPTIX_RESTIR", "BLOODSHOT_OPTIX_TEMPORAL", "BLOODSHOT_OPTIX_TAAU",
+            "BLOODSHOT_OPTIX_GUIDE", "BLOODSHOT_OPTIX_SER", "BLOODSHOT_OPTIX_SER_FREQ",
+            "BLOODSHOT_DENOISE", "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV",
+            "BLOODSHOT_LIGHT_TREE", "BLOODSHOT_SPP", "BLOODSHOT_BOUNCES", "BLOODSHOT_ADAPTIVE_ERROR",
+        ],
+        pairs.view_of(),
+    )?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("OptiX experiment $role failed: ${out.stdout} ${out.stderr}")
+        fail err(ErrorKind.Host, "OptiX experiment child $role failed")
+    }
+    out.stderr
+}
+
+priv fn experiment_child(role: str) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = "target/optix_exp"
+    if role == "base" || role == "st2" || role == "sort4_warp" {
+        let (gr, sr) = wavefront_rigid_scene(16u32, 2u32, 0.0)
+        oidn_write_f32s("$dir/rigid_$role.bin", trace_size(gr, sr, 64u32, 64u32)?.view_of())?
+        let (gg, sg) = wavefront_general_scene(16u32)?
+        oidn_write_f32s("$dir/gen_$role.bin", trace_size(gg, sg, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "hwtex" {
+        let (gg1, sg1) = wavefront_general_scene(16u32)?
+        oidn_write_f32s("$dir/gen_hwtex1.bin", trace_size(gg1, sg1, 64u32, 64u32)?.view_of())?
+        let (gg2, sg2) = wavefront_general_scene(16u32)?
+        oidn_write_f32s("$dir/gen_hwtex2.bin", trace_size(gg2, sg2, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "compact" {
+        let (g1, s1) = wavefront_rigid_scene(24u32, 2u32, 0.0)
+        oidn_write_f32s("$dir/compact1.bin", trace_size(g1, s1, 64u32, 64u32)?.view_of())?
+        let (g2, s2) = wavefront_rigid_scene(24u32, 2u32, 0.0)
+        oidn_write_f32s("$dir/compact2.bin", trace_size(g2, s2, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "restir" || role == "restir_rep" || role == "temporal" || role == "guide" {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let ball = g.add(Mesh3D.sphere(0.65, 3))
+        let s0 = experiment_moving_frame(panel, ball, 16u32, 0.0, 501u64)
+        let _ = trace_size(g, s0, 64u32, 64u32)?
+        let s1 = experiment_moving_frame(panel, ball, 16u32, 0.06, 502u64)
+        oidn_write_f32s("$dir/$role.bin", trace_size(g, s1, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "seq_ref" {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let ball = g.add(Mesh3D.sphere(0.65, 3))
+        let s1 = experiment_moving_frame(panel, ball, 16u32, 0.06, 502u64)
+        oidn_write_f32s("$dir/seq_ref.bin", trace_size(g, s1, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "ser3" {
+        let (gr, sr) = wavefront_rigid_scene(16u32, 2u32, 0.0)
+        oidn_write_f32s("$dir/rigid_ser3.bin", trace_size(gr, sr, 64u32, 64u32)?.view_of())?
+        return
+    }
+    fail err(ErrorKind.Host, "unknown OptiX experiment role $role")
+}
+
+test "bloodshot.gpu: Linux OptiX experimental wavefront modes, hwtex, temporal and SER" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if std.sys.Env.var("BLOODSHOT_LINUX_EXP_ROLE") is .Some(role) {
+            experiment_child(role)?
+            return
+        }
+        if std.sys.Env.var("BLOODSHOT_OPTIX_LIB").is_none() { return }
+        let dir = "target/optix_exp"
+        let _ = linux_aov_remove_dir(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = linux_aov_remove_dir(dir) }
+
+        let _ = experiment_spawn("base", [("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32")])?
+        let _ = experiment_spawn("st2", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"),
+        ])?
+        let _ = experiment_spawn("sort4_warp", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"), ("BLOODSHOT_OPTIX_WF_SORT", "4"),
+            ("BLOODSHOT_OPTIX_WF_WARP_ALLOC", "1"),
+        ])?
+        let _ = experiment_spawn("hwtex", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"), ("BLOODSHOT_OPTIX_HW_TEX", "1"),
+        ])?
+        let _ = experiment_spawn("compact", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"), ("BLOODSHOT_OPTIX_ADAPTIVE_COMPACT", "1"),
+            ("BLOODSHOT_OPTIX_COMPACT_TOL", "0.06"),
+        ])?
+        let _ = experiment_spawn("seq_ref", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"),
+        ])?
+        let _ = experiment_spawn("restir", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"), ("BLOODSHOT_OPTIX_RESTIR", "1"),
+        ])?
+        let _ = experiment_spawn("restir_rep", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"), ("BLOODSHOT_OPTIX_RESTIR", "1"),
+        ])?
+        let _ = experiment_spawn("temporal", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"), ("BLOODSHOT_OPTIX_TEMPORAL", "1"),
+        ])?
+        let _ = experiment_spawn("guide", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_OPTIX_WF_STREAMS", "2"), ("BLOODSHOT_OPTIX_GUIDE", "1"),
+        ])?
+        let _ = experiment_spawn("ser3", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "0"),
+            ("BLOODSHOT_OPTIX_SER", "3"), ("BLOODSHOT_OPTIX_SER_FREQ", "2"),
+        ])?
+
+        let rigid_base = oidn_read_f32s("$dir/rigid_base.bin")?
+        let rigid_st2 = oidn_read_f32s("$dir/rigid_st2.bin")?
+        let rigid_sw = oidn_read_f32s("$dir/rigid_sort4_warp.bin")?
+        let gen_base = oidn_read_f32s("$dir/gen_base.bin")?
+        let gen_st2 = oidn_read_f32s("$dir/gen_st2.bin")?
+        let gen_sw = oidn_read_f32s("$dir/gen_sort4_warp.bin")?
+
+        assert linux_light_tree_bits_eq(rigid_base.view_of(), rigid_st2.view_of())
+        assert linux_light_tree_bits_eq(rigid_base.view_of(), rigid_sw.view_of())
+        assert linux_light_tree_bits_eq(gen_base.view_of(), gen_st2.view_of())
+        assert linux_light_tree_bits_eq(gen_base.view_of(), gen_sw.view_of())
+
+        let hw1 = oidn_read_f32s("$dir/gen_hwtex1.bin")?
+        let hw2 = oidn_read_f32s("$dir/gen_hwtex2.bin")?
+        assert linux_light_tree_bits_eq(hw1.view_of(), hw2.view_of())
+        let shw = oidn_stats(hw1.view_of(), gen_base.view_of(), 64u32, 64u32)
+        assert shw.all_finite && shw.non_neg && shw.rmse < 0.03
+
+        let cmp1 = oidn_read_f32s("$dir/compact1.bin")?
+        let cmp2 = oidn_read_f32s("$dir/compact2.bin")?
+        assert linux_light_tree_bits_eq(cmp1.view_of(), cmp2.view_of())
+        let scmp = oidn_stats(cmp1.view_of(), rigid_base.view_of(), 64u32, 64u32)
+        assert scmp.all_finite && scmp.non_neg && scmp.rmse < 0.05
+
+        let seq_ref = oidn_read_f32s("$dir/seq_ref.bin")?
+        let restir = oidn_read_f32s("$dir/restir.bin")?
+        let restir_rep = oidn_read_f32s("$dir/restir_rep.bin")?
+        assert linux_light_tree_bits_eq(restir.view_of(), restir_rep.view_of())
+        let srst = oidn_stats(restir.view_of(), seq_ref.view_of(), 64u32, 64u32)
+        assert srst.all_finite && srst.non_neg && srst.mean_l > 0.02 && srst.rmse < 0.08
+
+        let temporal = oidn_read_f32s("$dir/temporal.bin")?
+        let stmp = oidn_stats(temporal.view_of(), seq_ref.view_of(), 64u32, 64u32)
+        assert stmp.all_finite && stmp.non_neg && stmp.mean_l > 0.02 && stmp.rmse < 0.08
+
+        let guide = oidn_read_f32s("$dir/guide.bin")?
+        let sgde = oidn_stats(guide.view_of(), seq_ref.view_of(), 64u32, 64u32)
+        assert sgde.all_finite && sgde.non_neg && sgde.mean_l > 0.02 && sgde.rmse < 0.08
+
+        let ser3 = oidn_read_f32s("$dir/rigid_ser3.bin")?
+        let sser = oidn_stats(ser3.view_of(), rigid_base.view_of(), 64u32, 64u32)
+        assert sser.all_finite && sser.non_neg && sser.rmse < 0.01
+    }
+}

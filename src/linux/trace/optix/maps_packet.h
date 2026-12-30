@@ -12,6 +12,7 @@ typedef struct {
 typedef struct {
   uint32_t width,height,levels,f16;
   const void *level[15];
+  uint64_t tex;
 } RtImage;
 
 static inline

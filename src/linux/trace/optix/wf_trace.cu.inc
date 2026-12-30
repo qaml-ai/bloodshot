@@ -61,8 +61,9 @@ static __device__ void wf_primary(unsigned x, unsigned y, unsigned seed, unsigne
   float3 up = wf_cross(r, fwd);
   float slope = c.eye.w + (c.closeEye.w - c.eye.w) * t;
   float s = slope / (float)wf.height;
-  float3 d = wf_add(fwd, wf_mul(wf_add(wf_mul(r, 2.f * (x + wf_draw(seed, sample, 0u)) - (float)wf.width),
-                                       wf_mul(up, (float)wf.height - 2.f * (y + wf_draw(seed, sample, 1u)))), s));
+  float jx = wf.jitter_x, jy = wf.jitter_y;
+  float3 d = wf_add(fwd, wf_mul(wf_add(wf_mul(r, 2.f * (x + wf_draw(seed, sample, 0u) + jx) - (float)wf.width),
+                                       wf_mul(up, (float)wf.height - 2.f * (y + wf_draw(seed, sample, 1u) + jy))), s));
   float radius = c.sky.w + (c.shutter.x - c.sky.w) * t;
   if (!radius) { ro = eye; rd = wf_unit(d); return; }
   float a = wf_draw(seed, sample, 2u), b = wf_draw(seed, sample, 3u), blades = c.bank.z;
@@ -160,6 +161,12 @@ static __device__ void wf_shadow_commit(unsigned idx) {
     d0.x += rad.x; d0.y += rad.y; d0.z += rad.z;
     wf.q.direct0[slot] = d0;
     if (wf.has_glossy) wf.q.diffuse[slot] = wf.q.sh_diff[idx];
+    if (wf.q.cur_res && !wf.sample_base && slot < wf.tw * wf.th) {
+      unsigned lp = wf.use_compact ? wf.q.active_lp[slot] : slot;
+      unsigned pixel = (wf.tile_y + lp / wf.tw) * wf.width + (wf.tile_x + lp % wf.tw);
+      float w = wf.q.cur_res[pixel].w;
+      if (w < 0.f) wf.q.cur_res[pixel].w = -w;
+    }
   } else {
     BsCamVec4 ind = wf.q.indirect[slot];
     ind.x += rad.x; ind.y += rad.y; ind.z += rad.z;
@@ -174,9 +181,16 @@ static __device__ void wf_shadow_commit(unsigned idx) {
 
 extern "C" __global__ void __raygen__wf_d0_rigid() {
   uint3 li = optixGetLaunchIndex();
-  unsigned lp = li.x, k = li.y;
-  unsigned slot = k * (wf.tw * wf.th) + lp;
-  if (wf.check_conv && (wf.q.pix[lp].flags & 2u)) { wf.q.hit_id[slot] = wf_skipped; return; }
+  unsigned tid = li.x, k = li.y, lp = tid, slot = k * (wf.tw * wf.th) + tid;
+  if (wf.use_compact) {
+    unsigned na = wf.q.counters[WfCounterActivePix];
+    if (tid >= na) return;
+    lp = wf.q.active_lp[tid];
+    slot = k * na + tid;
+  } else if (wf.check_conv && (wf.q.pix[lp].flags & 2u)) {
+    wf.q.hit_id[slot] = wf_skipped;
+    return;
+  }
   unsigned px = wf.tile_x + (lp % wf.tw), py = wf.tile_y + (lp / wf.tw);
   unsigned seed = wf_hash32(py * wf.width + px + (unsigned)wf.camera.temporal.x * 0x9e3779b9u);
   float3 ro, rd;
@@ -192,8 +206,9 @@ extern "C" __global__ void __raygen__wf_d0_rigid() {
 }
 
 extern "C" __global__ void __raygen__wf_dn_rigid() {
-  unsigned idx = optixGetLaunchIndex().x;
-  if (idx >= wf.q.counters[WfCounterActive]) return;
+  unsigned tid = optixGetLaunchIndex().x;
+  if (tid >= wf.q.counters[WfCounterActive]) return;
+  unsigned idx = wf.use_ray_sort ? wf.q.sort_idx[tid] : tid;
   BsCamVec4 ro = wf.q.b_ro[wf.cur_buf][idx], rd = wf.q.b_rd[wf.cur_buf][idx];
   optixTraverse(wf.tree, make_float3(ro.x, ro.y, ro.z), make_float3(rd.x, rd.y, rd.z),
                 0.f, FLT_MAX, 0.f, 4u, OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0);
@@ -219,9 +234,16 @@ extern "C" __global__ void __raygen__wf_shadow_rigid() {
 
 extern "C" __global__ void __raygen__wf_d0_general() {
   uint3 li = optixGetLaunchIndex();
-  unsigned lp = li.x, k = li.y;
-  unsigned slot = k * (wf.tw * wf.th) + lp;
-  if (wf.check_conv && (wf.q.pix[lp].flags & 2u)) { wf.q.hit_id[slot] = wf_skipped; return; }
+  unsigned tid = li.x, k = li.y, lp = tid, slot = k * (wf.tw * wf.th) + tid;
+  if (wf.use_compact) {
+    unsigned na = wf.q.counters[WfCounterActivePix];
+    if (tid >= na) return;
+    lp = wf.q.active_lp[tid];
+    slot = k * na + tid;
+  } else if (wf.check_conv && (wf.q.pix[lp].flags & 2u)) {
+    wf.q.hit_id[slot] = wf_skipped;
+    return;
+  }
   unsigned px = wf.tile_x + (lp % wf.tw), py = wf.tile_y + (lp / wf.tw);
   unsigned sample = wf.sample_base + k;
   unsigned seed = wf_hash32(py * wf.width + px + (unsigned)wf.camera.temporal.x * 0x9e3779b9u);
@@ -240,8 +262,9 @@ extern "C" __global__ void __raygen__wf_d0_general() {
 }
 
 extern "C" __global__ void __raygen__wf_dn_general() {
-  unsigned idx = optixGetLaunchIndex().x;
-  if (idx >= wf.q.counters[WfCounterActive]) return;
+  unsigned tid = optixGetLaunchIndex().x;
+  if (tid >= wf.q.counters[WfCounterActive]) return;
+  unsigned idx = wf.use_ray_sort ? wf.q.sort_idx[tid] : tid;
   BsCamVec4 ro = wf.q.b_ro[wf.cur_buf][idx], rd = wf.q.b_rd[wf.cur_buf][idx];
   unsigned id = wf_miss, tri = wf.q.b_cov[wf.cur_buf][idx], u = 0u, v = 0u, t = 0u;
   optixTrace(wf.tree, make_float3(ro.x, ro.y, ro.z), make_float3(rd.x, rd.y, rd.z),

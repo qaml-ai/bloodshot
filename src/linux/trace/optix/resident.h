@@ -23,6 +23,10 @@ typedef struct {
   uint64_t maps_key,dome_id;
   uint32_t cached_images;
   Allocation images_buf,texels_buf;
+  CUmipmappedArray *hw_arrays;
+  CUtexObject *hw_tex;
+  uint32_t hw_tex_count;
+  uint64_t hw_tex_key;
   Allocation sky_buf,cdf_buf,row_cdf_buf,row_cos_buf,sky_pdf_buf;
   // Named per-frame buffers so toggling optional passes never shifts slots.
   Allocation draws_buf,motion_buf,backdrop_buf,rays_buf,hits_buf,params_buf;
@@ -30,6 +34,13 @@ typedef struct {
   Allocation wf_arena,wf_tparams;
   uint32_t wf_tile_cap,wf_wave_cap;
   bool wf_has_groups;
+  // Experimental temporal / ReSTIR-DI / spatial-hash path-guide history across sequential frames.
+  Allocation temp_out,temp_guide,temp_draws,temp_hist[2];
+  Allocation restir_buf[2],guide_grid[2];
+  BsCamera temp_cam;
+  uint32_t temp_w,temp_h,temp_draws_n,temp_hist_idx,temp_frame_seq;
+  uint64_t temp_bank_id,temp_bank_ver;
+  bool temp_valid,restir_valid,guide_valid;
 } Resident;
 
 static bool matches(Snapshot s,const void *p,size_t bytes) {
@@ -68,6 +79,12 @@ static void release_scene(Resident *s) {
   drop_alloc(&s->scratch);
   drop_alloc(&s->images_buf);
   drop_alloc(&s->texels_buf);
+  for (uint32_t i=0;i<s->hw_tex_count;i++) {
+    if (s->hw_tex && s->hw_tex[i]) cuTexObjectDestroy(s->hw_tex[i]);
+    if (s->hw_arrays && s->hw_arrays[i]) cuMipmappedArrayDestroy(s->hw_arrays[i]);
+  }
+  free(s->hw_tex);
+  free(s->hw_arrays);
   drop_alloc(&s->sky_buf);
   drop_alloc(&s->cdf_buf);
   drop_alloc(&s->row_cdf_buf);
@@ -88,6 +105,15 @@ static void release_scene(Resident *s) {
   drop_alloc(&s->filter_tmp_buf);
   drop_alloc(&s->wf_arena);
   drop_alloc(&s->wf_tparams);
+  drop_alloc(&s->temp_out);
+  drop_alloc(&s->temp_guide);
+  drop_alloc(&s->temp_draws);
+  drop_alloc(&s->temp_hist[0]);
+  drop_alloc(&s->temp_hist[1]);
+  drop_alloc(&s->restir_buf[0]);
+  drop_alloc(&s->restir_buf[1]);
+  drop_alloc(&s->guide_grid[0]);
+  drop_alloc(&s->guide_grid[1]);
   if (s->compact_size) cuMemFree(s->compact_size);
   if (s->sobol) cuMemFree(s->sobol);
   if (s->energy) cuMemFree(s->energy);

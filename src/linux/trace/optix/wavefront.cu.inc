@@ -173,6 +173,8 @@ static __device__ unsigned wf_block_alloc(bool want, unsigned *shared_cnt, unsig
   return *shared_base + local_off;
 }
 
+#include "wf_exp.cu.inc"
+
 extern "C" __global__ void wf_next_depth(WfQueues q) {
   if (threadIdx.x == 0u) {
     q.counters[WfCounterActive] = q.counters[WfCounterNext];
@@ -193,14 +195,17 @@ extern "C" __global__ void wf_init_tile(WfQueues q, unsigned tile_count) {
   }
 }
 
-template<bool rigid>
+template<bool rigid, bool exp_mode>
 static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned tile_y,
                                         unsigned tw, unsigned th, unsigned sample_base,
                                         unsigned sample_batch) {
   __shared__ unsigned s_sh_cnt, s_sh_base, s_nx_cnt, s_nx_base;
   unsigned tile_count = tw * th;
+  bool compact = exp_mode && ((q.wf_flags & WfFlagCompact) != 0u);
+  unsigned stride = compact ? q.counters[WfCounterActivePix] : tile_count;
+  if (compact && !stride) return;
   unsigned slot = blockIdx.x * blockDim.x + threadIdx.x;
-  bool valid = slot < tile_count * sample_batch;
+  bool valid = slot < stride * sample_batch;
   bool want_sh = false, want_nx = false;
 
   float3 sh_p = rgb(0.f), sh_wi = rgb(0.f), sh_rad = rgb(0.f), sh_diff = rgb(0.f);
@@ -212,8 +217,9 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
   if (valid) {
     unsigned hid = q.hit_id[slot];
     if (hid != wf_skipped) {
-      unsigned k = slot / tile_count;
-      unsigned lp = slot - k * tile_count;
+      unsigned k = slot / stride;
+      unsigned tid = slot - k * stride;
+      unsigned lp = compact ? q.active_lp[tid] : tid;
       unsigned px = tile_x + (lp % tw), py = tile_y + (lp / tw);
       unsigned pixel = py * frame.width + px;
       unsigned limit = (unsigned)frame.camera.quality.y;
@@ -273,7 +279,14 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
           if constexpr (!rigid) {
             if (sh.water > 0.f) water = sh.water * wf_fresnel_water(dot(wo, f.g));
           }
-          DirectSample ds = direct_propose(f, b, wo, net, 0u, last);
+          DirectSample ds = {};
+          if constexpr (exp_mode) {
+            ds = (q.wf_flags & WfFlagRestir)
+                   ? wf_direct_restir(f, b, wo, net, pixel, hid, gz, last, q)
+                   : direct_propose(f, b, wo, net, 0u, last);
+          } else {
+            ds = direct_propose(f, b, wo, net, 0u, last);
+          }
           if (ds.ok) {
             float3 rad = ds.rad * (1.f - water);
             if (peak(rad) > 0.f) {
@@ -299,12 +312,26 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
               }
             }
             if (!bounced_water) {
-              float z = net.draw(10u);
-              float3 wi = scatter(b, f.n, wo, net.draw(8u), net.draw(9u), z);
+              float z = net.draw(10u), u8 = net.draw(8u), u9 = net.draw(9u);
+              float3 wi;
+              float gpdf = 0.f;
+              bool guide_active = false;
+              if constexpr (exp_mode) {
+                if ((q.wf_flags & WfFlagGuide) && q.guide_read && sh.rough > 0.35f && b.ps + b.pc < 0.55f) {
+                  if (z < 0.5f) {
+                    guide_active = wf_guide_scatter(q, f.point, f.n, u8, u9, z * 2.f, wi, gpdf);
+                  } else {
+                    wi = scatter(b, f.n, wo, u8, u9, (z - 0.5f) * 2.f);
+                    guide_active = wf_guide_pdf_eval(q, f.point, f.n, wi, gpdf);
+                  }
+                }
+              }
+              if (!guide_active) wi = scatter(b, f.n, wo, u8, u9, z);
               if (dot(wi, f.g) > 0.f) {
                 float npdf = 0.f;
                 float3 df = rgb(0.f);
                 float3 val = evaluate(b, f.n, wo, wi, &npdf, &df);
+                if (guide_active) npdf = 0.5f * npdf + 0.5f * gpdf;
                 if (npdf > 1.e-9f) {
                   shv = df / component_floor(val, 1.e-10f);
                   weight = weight * (val / npdf);
@@ -333,7 +360,9 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
   }
   unsigned limit = (unsigned)frame.camera.quality.y;
   if (limit > 0u) {
-    unsigned spos = wf_block_alloc(want_sh, &s_sh_cnt, &s_sh_base, q.counters + WfCounterShadow);
+    bool warp_alloc = (q.wf_flags & WfFlagWarpAlloc) != 0u;
+    unsigned spos = warp_alloc ? wf_warp_alloc(want_sh, q.counters + WfCounterShadow)
+                               : wf_block_alloc(want_sh, &s_sh_cnt, &s_sh_base, q.counters + WfCounterShadow);
     if (want_sh) {
       q.sh_o[spos] = vec(sh_p, sh_end);
       q.sh_d[spos] = vec(sh_wi, sh_time);
@@ -342,7 +371,8 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
       q.sh_slot[spos] = slot;
       if constexpr (!rigid) q.sh_cov[spos] = sh_cov;
     }
-    unsigned npos = wf_block_alloc(want_nx, &s_nx_cnt, &s_nx_base, q.counters + WfCounterNext);
+    unsigned npos = warp_alloc ? wf_warp_alloc(want_nx, q.counters + WfCounterNext)
+                               : wf_block_alloc(want_nx, &s_nx_cnt, &s_nx_base, q.counters + WfCounterNext);
     if (want_nx) {
       q.b_ro[1][npos] = vec(nx_p, sh_time);
       q.b_rd[1][npos] = vec(nx_d, nx_pdf);
@@ -353,15 +383,16 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
   }
 }
 
-template<bool rigid>
+template<bool rigid, bool exp_mode>
 static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned tile_y,
                                         unsigned tw, unsigned th, unsigned sample_base,
                                         unsigned depth, unsigned cur_buf) {
   unsigned active = q.counters[WfCounterActive];
   if (blockIdx.x * blockDim.x >= active) return;
   __shared__ unsigned s_sh_cnt, s_sh_base, s_nx_cnt, s_nx_base;
-  unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
-  bool valid = idx < active;
+  unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+  bool valid = tid < active;
+  unsigned idx = (valid && (q.wf_flags & WfFlagSorted)) ? q.sort_idx[tid] : tid;
   bool want_sh = false, want_nx = false;
 
   unsigned slot = 0u, sh_grp = 0u, sh_cov = 0u;
@@ -372,9 +403,12 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
 
   if (valid) {
     unsigned tile_count = tw * th;
+    bool compact = exp_mode && ((q.wf_flags & WfFlagCompact) != 0u);
+    unsigned stride = compact ? q.counters[WfCounterActivePix] : tile_count;
     slot = q.b_slot[cur_buf][idx];
-    unsigned k = slot / tile_count;
-    unsigned lp = slot - k * tile_count;
+    unsigned k = slot / stride;
+    unsigned ltid = slot - k * stride;
+    unsigned lp = compact ? q.active_lp[ltid] : ltid;
     unsigned px = tile_x + (lp % tw), py = tile_y + (lp / tw);
     unsigned pixel = py * frame.width + px;
     unsigned limit = (unsigned)frame.camera.quality.y;
@@ -439,6 +473,9 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
         if (ds.ok) {
           float3 rad = weight * (ds.rad * (1.f - water));
           if (peak(rad) > 0.f) {
+            if constexpr (exp_mode) {
+              if ((q.wf_flags & WfFlagGuide) && depth == 1u) wf_guide_deposit(q, ray_o, ray_d, ds.rad);
+            }
             want_sh = true;
             sh_p = f.p; sh_wi = ds.wi; sh_end = ds.end; sh_rad = rad; sh_grp = ds.group;
           }
@@ -492,7 +529,9 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
     }
   }
   if (depth < (unsigned)frame.camera.quality.y) {
-    unsigned spos = wf_block_alloc(want_sh, &s_sh_cnt, &s_sh_base, q.counters + WfCounterShadow);
+    bool warp_alloc = (q.wf_flags & WfFlagWarpAlloc) != 0u;
+    unsigned spos = warp_alloc ? wf_warp_alloc(want_sh, q.counters + WfCounterShadow)
+                               : wf_block_alloc(want_sh, &s_sh_cnt, &s_sh_base, q.counters + WfCounterShadow);
     if (want_sh) {
       q.sh_o[spos] = vec(sh_p, sh_end);
       q.sh_d[spos] = vec(sh_wi, sh_time);
@@ -501,7 +540,8 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
       if constexpr (!rigid) q.sh_cov[spos] = sh_cov;
     }
     unsigned nbuf = cur_buf ^ 1u;
-    unsigned npos = wf_block_alloc(want_nx, &s_nx_cnt, &s_nx_base, q.counters + WfCounterNext);
+    unsigned npos = warp_alloc ? wf_warp_alloc(want_nx, q.counters + WfCounterNext)
+                               : wf_block_alloc(want_nx, &s_nx_cnt, &s_nx_base, q.counters + WfCounterNext);
     if (want_nx) {
       q.b_ro[nbuf][npos] = vec(nx_p, sh_time);
       q.b_rd[nbuf][npos] = vec(nx_d, nx_pdf);
@@ -515,22 +555,22 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
 extern "C" __global__ __launch_bounds__(256, 2)
 void wf_shade_d0_rigid(WfQueues q, unsigned tx, unsigned ty, unsigned tw,
                        unsigned th, unsigned sbase, unsigned sbatch) {
-  wf_shade_d0_impl<true>(q, tx, ty, tw, th, sbase, sbatch);
+  wf_shade_d0_impl<true, false>(q, tx, ty, tw, th, sbase, sbatch);
 }
 extern "C" __global__ __launch_bounds__(256, 2)
 void wf_shade_d0_general(WfQueues q, unsigned tx, unsigned ty, unsigned tw,
                          unsigned th, unsigned sbase, unsigned sbatch) {
-  wf_shade_d0_impl<false>(q, tx, ty, tw, th, sbase, sbatch);
+  wf_shade_d0_impl<false, false>(q, tx, ty, tw, th, sbase, sbatch);
 }
 extern "C" __global__ __launch_bounds__(256, 3)
 void wf_shade_dn_rigid(WfQueues q, unsigned tx, unsigned ty, unsigned tw,
                        unsigned th, unsigned sbase, unsigned depth, unsigned cbuf) {
-  wf_shade_dn_impl<true>(q, tx, ty, tw, th, sbase, depth, cbuf);
+  wf_shade_dn_impl<true, false>(q, tx, ty, tw, th, sbase, depth, cbuf);
 }
 extern "C" __global__ __launch_bounds__(256, 2)
 void wf_shade_dn_general(WfQueues q, unsigned tx, unsigned ty, unsigned tw,
                          unsigned th, unsigned sbase, unsigned depth, unsigned cbuf) {
-  wf_shade_dn_impl<false>(q, tx, ty, tw, th, sbase, depth, cbuf);
+  wf_shade_dn_impl<false, false>(q, tx, ty, tw, th, sbase, depth, cbuf);
 }
 
 static __device__ void wf_moment_add(BsCamVec4 &m, float3 c, float sign = 1.f) {
@@ -688,3 +728,5 @@ extern "C" __global__ void wf_resolve(WfQueues q, unsigned tx, unsigned ty, unsi
   unsigned pixel = (ty + lp / tw) * frame.width + (tx + lp % tw);
   wf_write_pixel(p, pg, pixel);
 }
+
+#include "wf_exp_post.cu.inc"

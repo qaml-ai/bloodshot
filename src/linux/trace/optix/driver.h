@@ -129,9 +129,17 @@ static uint32_t ser_mode(void) {
   const char *s=getenv("BLOODSHOT_OPTIX_SER");
   if (s && *s) {
     long v=strtol(s,NULL,10);
-    if (v>=0 && v<=2) return (uint32_t)v;
+    if (v>=0 && v<=3) return (uint32_t)v;
   }
   return gpu.ser ? 2u : 0u;
+}
+static uint32_t ser_freq(void) {
+  const char *s=getenv("BLOODSHOT_OPTIX_SER_FREQ");
+  if (s && *s) {
+    long v=strtol(s,NULL,10);
+    if (v>=1 && v<=8) return (uint32_t)v;
+  }
+  return 1u;
 }
 
 static bool gpu_filter_enabled(void) {
@@ -365,17 +373,31 @@ static void populate(void *plane,size_t bytes) {
 #endif
 }
 
+#include "hw_tex.h"
+
 static bool bind_textures(Request *r,const RtFrame *f,RtLaunch *d,CUstream stream) {
   Resident *s=&gpu.scene;
   const RtLaunch *h=&f->launch;
   if (!h->image_count) { d->images=NULL; return true; }
-  if (s->maps_key==f->maps_key && s->cached_images==h->image_count && s->images_buf.ptr) {
+  bool use_hw=hw_tex_enabled();
+  uint64_t key=f->maps_key ^ (use_hw ? 0x517cc1b727220a95ull : 0ull);
+  if (s->maps_key==key && s->cached_images==h->image_count && s->images_buf.ptr) {
     d->images=(const RtImage *)(uintptr_t)s->images_buf.ptr;
     return true;
   }
   if (gpu.direct) {
-    if (!upload_named(r,&s->images_buf,h->images,h->image_count*sizeof(RtImage),stream)) return false;
-    s->maps_key=f->maps_key;
+    if (use_hw) {
+      RtImage *dev=malloc(h->image_count*sizeof *dev);
+      if (!dev) { snprintf(r->message,r->capacity,"cannot allocate hw texture table"); return false; }
+      memcpy(dev,h->images,h->image_count*sizeof *dev);
+      bool ok=hw_tex_build(r,s,h->images,h->image_count,f->maps_key,dev) &&
+              upload_named(r,&s->images_buf,dev,h->image_count*sizeof *dev,stream);
+      free(dev);
+      if (!ok) return false;
+    } else {
+      if (!upload_named(r,&s->images_buf,h->images,h->image_count*sizeof(RtImage),stream)) return false;
+    }
+    s->maps_key=key;
     s->cached_images=h->image_count;
     d->images=(const RtImage *)(uintptr_t)s->images_buf.ptr;
     return true;
@@ -507,6 +529,7 @@ static bool launch(Request *r,const RtFrame *f,bool *did_filter,bool *did_wf) {
   const RtLaunch *h=&f->launch;
   RtLaunch d=*h;
   d.use_ser=ser_mode();
+  d.ser_freq=ser_freq();
   size_t pixels=(size_t)h->width*h->height;
 #define NAMED(field,slot,src,bytes,stream) do { \
     if (!upload_named(r,&s->slot,(src),(bytes),(stream))) return false; \
@@ -583,7 +606,7 @@ static bool launch(Request *r,const RtFrame *f,bool *did_filter,bool *did_wf) {
   CUDA(cuStreamWaitEvent(gpu.trace,gpu.ready,0));
   pt_elapsed(&r->stamp,"upload");
   if (use_wf) {
-    if (!wf_run(r,&d,r->pass==&gpu.rigid)) return false;
+    if (!wf_run(r,f,&d,r->pass==&gpu.rigid)) return false;
     *did_wf=true;
   } else {
     OPTIX(optixLaunch(r->pass->pipeline,gpu.trace,s->params_buf.ptr,sizeof d,&r->pass->sbt,d.width,d.height,1));

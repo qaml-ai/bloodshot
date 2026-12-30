@@ -130,6 +130,23 @@ Recommended starting points on DGX Spark GB10 (all with
 * **Maximum speed (smooth 60 fps motion):** add `BLOODSHOT_FRAME_INTERP=2`
   (~4.2–4.7× faster total incl. PNG encode; byte-exact reverse replay).
 
+### Experimental OptiX controls (opt-in)
+
+Additional opt-in environment controls expose experimental GB10 wavefront and
+megakernel techniques while leaving defaults unchanged:
+
+| Env var | Values | Default | Determinism / Notes |
+| --- | --- | --- | --- |
+| `BLOODSHOT_OPTIX_WF_STREAMS` | `1`..`4` | `1` | Runs 2–4 wavefront tile arenas concurrently across CUDA streams (`2` auto-caps rigid tile edge to `64` for L2 fit). **Byte-identical** with `1`. |
+| `BLOODSHOT_OPTIX_WF_SORT` | `0`..`4` | `0` | Wavefront ray/hit bucketing (`1` hits all depths, `2` rays, `3` both, `4` hits at heavy indirect depths 1–2 only). **Byte-identical** with `0`. |
+| `BLOODSHOT_OPTIX_WF_WARP_ALLOC` | `0`, `1` | `0` | Barrier-free warp-ballot queue compaction (`__ballot_sync`) instead of block-shared compaction. **Byte-identical** with `0`. |
+| `BLOODSHOT_OPTIX_HW_TEX` | `0`, `1` | `0` | Hardware `CUtexObject` 16× anisotropic `tex2DGrad` filtering for power-of-two wrapped textures (software fallback otherwise). Single-frame deterministic; ~0.9998 SSIM vs software EWA. |
+| `BLOODSHOT_OPTIX_SER` / `BLOODSHOT_OPTIX_SER_FREQ` | `0`..`3` / `1`..`8` | `2` / `1` | Megakernel (`WAVEFRONT=0`) SER policy: `3` adds material-class coherence hints and reorders every `FREQ`-th bounce (e.g. `SER=3 SER_FREQ=2`). |
+| `BLOODSHOT_OPTIX_ADAPTIVE_COMPACT` / `BLOODSHOT_OPTIX_COMPACT_TOL` | `0`, `1` / float | `0` / `0.06` | 2-pass compacting adaptive sparse wavefront (4-spp pilot → compact unconverged pixels → Pass-2 refinement). **Single-frame deterministic** (reverse-order byte-exact). |
+| `BLOODSHOT_OPTIX_RESTIR` | `0`, `1` | `0` | Wavefront ReSTIR-DI: M=8 stratified RIS + visibility-verified analytic 3D motion-vector temporal reservoir reuse across sequential frames. Sequential-order deterministic. |
+| `BLOODSHOT_OPTIX_TEMPORAL` / `BLOODSHOT_OPTIX_TAAU` | `0`, `1` | `0` | Analytic 3D motion-vector linear HDR temporal accumulation before OIDN (3×3 variance clipping + glossy alpha boost; `TAAU=1` adds Halton(2,3) camera jitter). Sequential-order deterministic. |
+| `BLOODSHOT_OPTIX_GUIDE` | `0`, `1` | `0` | Double-buffered 3D spatial-hash 8-octant directional path guide (50/50 exact 1-sample MIS with BSDF). Sequential-order deterministic. |
+
 ## Open Image Denoise on Linux
 
 Set `BLOODSHOT_DENOISE=oidn` to replace the spatial à-trous passes with
