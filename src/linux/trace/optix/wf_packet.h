@@ -24,7 +24,7 @@ enum {
 typedef struct {
   float ua, uv, upick, w;      // selected light proposal coords + UCW
   float phat, z;
-  uint32_t m_id;               // low 8 bits = M (capped <= 24), high 24 bits = draw id
+  uint32_t m_id;               // bits 0..5 = M (<= 16), 6..10 = rough_u5, 11..15 = alb_u5, 16..31 = draw id
   uint32_t n_pack;             // oct-encoded normal (2 x int16)
 } WfReservoir;
 
@@ -105,6 +105,7 @@ typedef struct {
   float *guide_write;
   float guide_cell;
   uint32_t wf_flags;
+  uint32_t restir_m;
 } WfQueues;
 
 // Slim launch params for the OptiX traversal module.

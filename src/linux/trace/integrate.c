@@ -718,7 +718,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   }
   pt_elapsed(&stamp,"guides_filter");
   if ((error=pt_photons(&e))) goto done;
-  if ((error=pt_shafts(&e))) goto done;
+  if ((!s->optix || !pt_optix_shafts_plate(&e)) && (error=pt_shafts(&e))) goto done;
   if ((aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte|PtAovLightGroups,&e,tick))) goto done;
   if (s->reveal.mode) {
     if ((error=pt_ensure_bvh(&world))) goto done;

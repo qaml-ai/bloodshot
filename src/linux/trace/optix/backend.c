@@ -8,6 +8,9 @@
 #include "driver.h"
 #else
 #include "../transport.h"
+#include "../medium.h"
+#include "../maps.h"
+#include "../fire/domain.h"
 #include "texture.h"
 #include "geometry.h"
 #include "queue.h"
@@ -23,7 +26,19 @@ static_assert(NetAxes==128 && Primary==1 && Shadow==2 && Indirect==4);
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static RtRender *render;
 static RtFilter *filter_fn;
+static RtShafts *shafts_fn;
+static RtUpscale *upscale_fn;
+static RtGrade *grade_fn;
 static char unavailable[512];
+
+static bool gpu_volumes_enabled(void) {
+  const char *s=getenv("BLOODSHOT_OPTIX_GPU_VOLUMES");
+  return s && strcmp(s,"1")==0;
+}
+static bool gpu_grade_enabled(void) {
+  const char *s=getenv("BLOODSHOT_OPTIX_GPU_GRADE");
+  return s && strcmp(s,"1")==0;
+}
 
 static void load(void) {
   const char *path=getenv("BLOODSHOT_OPTIX_LIB");
@@ -35,6 +50,9 @@ static void load(void) {
   if (lib) {
     render=(RtRender *)dlsym(lib,"pt_optix_render");
     filter_fn=(RtFilter *)dlsym(lib,"pt_optix_filter");
+    shafts_fn=(RtShafts *)dlsym(lib,"pt_optix_shafts");
+    upscale_fn=(RtUpscale *)dlsym(lib,"pt_optix_upscale");
+    grade_fn=(RtGrade *)dlsym(lib,"pt_optix_grade");
   }
   if (!render) {
     const char *error=dlerror();
@@ -47,15 +65,29 @@ static bool white(V v) { return v.x==1 && v.y==1 && v.z==1; }
 // Both transports use the same OptiX hierarchy. Keep the specialized
 // estimators and multi-output paths in the reference integrator, yielding
 // only at the shared intersection boundary (queue.h).
-static bool shared_transport(const Exposure *e) {
+static bool shared_transport(const Exposure *e,bool *out_gpu_vol) {
+  if (out_gpu_vol) *out_gpu_vol=false;
   const World *w=e->world;
   const float *c=w->c;
-  if (w->spheres || w->mediums || w->holdout || w->reveal || w->panes ||
-      w->bank->grooms || w->fire || w->light_tree || w->nested_prio) return true;
+  bool gv=gpu_volumes_enabled();
+  bool has_fog=w->fog0.x>0.f;
+  bool has_air=c[BS_CAM_AIR_SIGMA_S]>0.f || c[BS_CAM_AIR_SIGMA_A]>0.f;
+  bool has_med=w->mediums!=NULL && (w->med_analytic || w->med_all_boxes) && w->null_vol_count>0u && w->null_vol_count<=8u;
+  bool has_fire=w->fire!=NULL && !w->fire->ash && !w->fire->fuel && !w->exclusion_count && !w->cryo;
+  if (w->spheres || w->holdout || w->reveal || w->bank->grooms ||
+      w->light_tree || w->cryo || w->mists || w->exclusion_count) return true;
+  if (!gv) {
+    if (w->panes || w->mediums || w->med_tlas_nulls || w->fire || w->nested_prio || has_air) return true;
+  } else {
+    if (w->panes && !(has_med && w->med_tlas_nulls)) return true;
+    if (w->mediums && !has_med) return true;
+    if (w->med_tlas_nulls && !has_med) return true;
+    if (w->fire && !has_fire) return true;
+    if (w->nested_prio && !has_med) return true;
+  }
   if (w->glass && !w->dispersion && c[BS_CAM_DENOISE_PASSES]>0 &&
       c[BS_CAM_FIREFLY_LIMIT]>0 && c[BS_CAM_BOUNCES]>=4) return true;
-  if (e->budget || c[BS_CAM_HISTORY_COUNT] ||
-      c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_DI_CANDIDATES] ||
+  if (e->budget || c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES] ||
       c[BS_CAM_PHOTONS] || c[BS_CAM_PROBE_ITERS] || c[BS_CAM_IN_FILTER_GLOSSY] ||
       c[BS_CAM_OPAQUE_SPP] || c[BS_CAM_IN_EDGE_SPP]) return true;
   for (unsigned j=0;j<w->count;j++) {
@@ -65,6 +97,8 @@ static bool shared_transport(const Exposure *e) {
     if (o->canopy || (flags&GroomBit) || (o->moves && m->finish.w!=BS_DRAW_INSTANCE) ||
         ((flags&PaintBit) && (o->moves || (flags&MotionBit)))) return true;
     if (m->finish.w==BS_DRAW_DIRECTIONAL) continue;
+    if (gv && m->finish.w==BS_DRAW_FOG) continue;
+    if (gv && has_fire && m->finish.w==BS_DRAW_PLUME) continue;
     if (m->finish.w==BS_DRAW_POINT_LIGHT) {
       if (pt_lamp_ignore(m)) return true;
       continue;
@@ -77,21 +111,38 @@ static bool shared_transport(const Exposure *e) {
     if (m->finish.w!=BS_DRAW_INSTANCE) return true;
     if (m->medium.w>1.f && (pt_scatter_rate(m)>0 || peak(m->scatter.xyz)>0 ||
         peak(m->emit.xyz)>0 || (m->media.w>0 && c[BS_CAM_SPLIT_GLASS]))) return true;
-    // Procedural pooling and a flooded normal map share the relief field.
     if (m->x.w && (!m->y.w || m->maps.y)) return true;
-    // pt_mediums_attach has already removed inert null boundaries. A
-    // zero-density medium must not change which shader evaluates the shell.
     const BsMatExt *ext=o->ext;
     if (ext && (ext->present_bits || ext->weather_flags || ext->specular_aa ||
                 ext->weave_warp || ext->sheer || ext->fiber_tt)) return true;
+    if (gv && ext && (ext->dielectric_priority>0u || (m->medium.w>1.f && ext->medium_id>0u)))
+      return true;
     if (m->scatter.w || m->aux_maps.z || m->finish.y || m->z.w ||
         m->detail.w || m->lamp.x || m->lamp.z || m->close_z.w || peak(m->media.xyz)>0 ||
         m->cone.w==6 || m->film.x || m->fuzz.w || m->surface.y || !white(m->spec_tint.xyz) ||
         (m->finish.x && !white(m->coat.xyz))) return true;
   }
+  if (gv && (has_fog || has_air || has_med || has_fire) && out_gpu_vol) *out_gpu_vol=true;
   return false;
 }
 static BsCamVec4 vector(V v) { return (BsCamVec4){v.x,v.y,v.z,0}; }
+static BsCamVec4 vector4(V4 v) { return (BsCamVec4){v.x,v.y,v.z,v.w}; }
+static uint64_t vol_mix64(uint64_t h,uint64_t v) { return (h ^ v) * 1099511628211ull; }
+static RtVolFog pack_vol_fog(const World *w) {
+  const float *c=w->c;
+  bool has_air=c[BS_CAM_AIR_SIGMA_S]>0.f || c[BS_CAM_AIR_SIGMA_A]>0.f;
+  bool has_shafts=false;
+  if (c[BS_CAM_AIR_SIGMA_S]>0.f)
+    for (unsigned j=0;j<w->light_count;j++)
+      has_shafts|=w->objects[w->lights[j]].m.lamp.x>0.f;
+  return (RtVolFog){
+    .fog0=vector4(w->fog0),.fog1=vector4(w->fog1),.fog3=vector4(w->fog3),
+    .fog4=vector4(w->fog4),.air0=vector4(w->air0),.air1=vector4(w->air1),
+    .fog_sun_inscatter=w->fog_sun_inscatter,.fog_anisotropy=w->fog_anisotropy,
+    .has_fog=w->fog0.x>0.f,.has_air=has_air,.has_shafts=has_shafts,
+    .has_fire=w->fire!=NULL && !w->fire->ash && !w->fire->fuel && !w->exclusion_count && !w->cryo
+  };
+}
 
 const char *pt_optix(Exposure *e,bool force,bool *active) {
   const World *w=e->world;
@@ -99,7 +150,8 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
   pthread_once(&once,load);
   if (!render) return force ? unavailable : NULL;
 
-  bool shared=shared_transport(e);
+  bool gpu_vol=false;
+  bool shared=shared_transport(e,&gpu_vol);
   RtDraw *draws=calloc(w->count ? w->count : 1,sizeof *draws);
   if (!draws) return "cannot allocate OptiX draws";
   uint32_t finite_suns=0;
@@ -137,6 +189,7 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
       .cone={m->cone.x,m->cone.y,m->cone.z,m->cone.w},
       .specular=m->finish.w==BS_DRAW_INSTANCE ? m->surface.z : pt_lamp_specular_scale(m),
       .portal_w=portal_w,.portal_h=portal_h,.portal_inv_w=portal_inv_w,.portal_inv_h=portal_inv_h,.portal_r2=portal_r2,
+      .air_scatter=kind>0 ? m->lamp.x : 0.f,
       .mesh=o->mesh,.mask=o->mask,.kind=kind,.area=o->area,.pmf=o->pmf,.cdf=o->cdf,
       .one_sided=m->finish.w==BS_DRAW_STUDIO_LIGHT && m->cone.x>0,
       .group=pt_light_group(m),.matte=o->ext ? o->ext->matte_group : 0,
@@ -168,9 +221,82 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
   }
   static _Thread_local char message[1024];
   RtGeometry geometry={0};
+  RtVolGrid *vol_grids=NULL;
+  RtNullVol *null_vols=NULL;
+  BsCamVec4 *fire_coal=NULL;
+  if (!shared && gpu_vol) f.gpu_volumes=1u;
   const char *error=geometry_packet(w,&f,&geometry,draws);
   if (!error && bytes!=BS_OPTIX_ENERGY_BYTES) error="unexpected GGX table dimensions";
   if (!error) error=rt_textures(w,&f,shared);
+  if (!error && !shared && gpu_vol) {
+    f.launch.vol_fog=pack_vol_fog(w);
+    if (w->mediums && (w->med_analytic || w->med_all_boxes) && w->null_vol_count && w->maps && w->maps->vol_count) {
+      uint32_t vc=w->maps->vol_count;
+      vol_grids=calloc(vc,sizeof *vol_grids);
+      null_vols=calloc(w->null_vol_count,sizeof *null_vols);
+      if (!vol_grids || !null_vols) error="cannot allocate OptiX volume packet";
+      else {
+        uint64_t vk=vol_mix64(vol_mix64(14695981039346656037ull,w->maps->id),w->maps->version);
+        for (uint32_t i=0;i<vc;i++) {
+          const PtVol3D *v=w->maps->vols+i;
+          vol_grids[i]=(RtVolGrid){.data=v->data,.bounds=(const BsCamVec4 *)v->bounds,
+            .nx=v->nx,.ny=v->ny,.nz=v->nz,.bx=v->bx,.by=v->by,.bz=v->bz,.f16=v->f16 ? 1u : 0u};
+          vk=vol_mix64(vol_mix64(vk,v->map_index),((uint64_t)v->nx<<32)|((uint64_t)v->ny<<16)|v->nz);
+        }
+        for (uint32_t i=0;i<w->null_vol_count;i++) {
+          const PtNullVol nv=w->null_vols[i];
+          const Object *vo=w->objects+nv.inst;
+          const BsMedium3D *hm=pt_medium_of_obj(w,vo);
+          if (!hm) continue;
+          null_vols[i]=(RtNullVol){
+            .bmin=vector(nv.bmin),.bmax=vector(nv.bmax),
+            .center={hm->center[0],hm->center[1],hm->center[2],0.f},
+            .half_extent={hm->half_extent[0],hm->half_extent[1],hm->half_extent[2],0.f},
+            .sigma_a_base={hm->sigma_a_base[0],hm->sigma_a_base[1],hm->sigma_a_base[2],0.f},
+            .sigma_a_scale={hm->sigma_a_scale[0],hm->sigma_a_scale[1],hm->sigma_a_scale[2],0.f},
+            .emit_color={hm->emit_color[0],hm->emit_color[1],hm->emit_color[2],0.f},
+            .majorant=hm->majorant,.sigma_s_scale=hm->sigma_s_scale,.emit_scale=hm->emit_scale,
+            .phase_g=hm->phase_g,.inst=nv.inst,.vol_slot=hm->vol_slot,.flags=hm->flags,
+            .max_steps=hm->max_steps,.max_scatters=hm->max_scatters,
+            .draw_mask=(uint32_t)vo->m.origin.w,.group=pt_light_group(&vo->m)
+          };
+        }
+        f.launch.vol_grids=vol_grids; f.launch.vol_grid_count=vc;
+        f.launch.null_vols=null_vols; f.launch.null_vol_count=w->null_vol_count;
+        f.vol_key=vk ? vk : 1ull;
+      }
+    }
+    if (!error && f.launch.vol_fog.has_fire && w->fire) {
+      const struct Fire *fi=w->fire;
+      if (fi->lamps) {
+        fire_coal=malloc(2ull*fi->lamps*sizeof *fire_coal);
+        if (!fire_coal) error="cannot allocate OptiX fire cluster buffer";
+        else for (unsigned j=0;j<fi->lamps;j++) {
+          Coal q=fi->lights[j];
+          fire_coal[2*j]=(BsCamVec4){q.center.x,q.center.y,q.center.z,q.radius2};
+          fire_coal[2*j+1]=(BsCamVec4){q.power.x,q.power.y,q.power.z,q.cdf};
+        }
+      }
+      if (!error) {
+        uint64_t fk=vol_mix64(vol_mix64(vol_mix64(14695981039346656037ull,fi->version),fi->step),fi->lamps);
+        if (fi->heat[0]) {
+          uint32_t b0=0,b1=0;
+          size_t mid=4ull*fi->box.n.x*fi->box.n.y*fi->box.n.z;
+          float w0=fi->heat[0][0].w,w1=fi->heat[0][mid].w;
+          memcpy(&b0,&w0,4);
+          memcpy(&b1,&w1,4);
+          fk=vol_mix64(fk,((uint64_t)b0<<32)|b1);
+        }
+        f.fire_key=fk ? fk : 1ull;
+        f.launch.vol_fire=(RtVolFire){
+          .origin=vector(fi->box.o),.pitch=vector(fi->box.pitch),
+          .nx=fi->box.n.x,.ny=fi->box.n.y,.nz=fi->box.n.z,.lamps=fi->lamps,
+          .heat0=(const BsCamVec4 *)fi->heat[0],.heat1=(const BsCamVec4 *)fi->heat[1],
+          .scatter=(const BsCamVec4 *)fi->scatter,.coal=fire_coal
+        };
+      }
+    }
+  }
   if (shared) {
     f.shade=shade;
     f.host=e;
@@ -184,6 +310,9 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
     f.filter_wide=(e->control&Wide)!=0;
   }
   int rc=error ? 0 : render(BS_OPTIX_ABI,&f,message,sizeof message);
+  free(fire_coal);
+  free(null_vols);
+  free(vol_grids);
   geometry_release(&geometry);
   free((void *)f.launch.images);
   free(draws);
@@ -217,5 +346,43 @@ bool pt_optix_filter_plate(Exposure *e,V4 *tmp) {
   memcpy(&job.camera,e->world->c,sizeof(BsCamera));
   char message[256];
   return filter_fn(BS_OPTIX_ABI,&job,message,sizeof message)!=0;
+}
+
+bool pt_optix_shafts_plate(Exposure *e) {
+  if (!shafts_fn || !e || e->cropped || !gpu_volumes_enabled()) return false;
+  const World *w=e->world;
+  if (!(w->c[BS_CAM_AIR_SIGMA_S]>0.f)) return false;
+  bool gpu_vol=false;
+  if (shared_transport(e,&gpu_vol) || !gpu_vol) return false;
+  RtVolFog vf=pack_vol_fog(w);
+  if (!vf.has_shafts) return true;
+  RtShaftsJob job={
+    .vol_fog=vf,
+    .output=(BsCamVec4 *)e->output,
+    .media=(BsCamVec4 *)e->media,
+    .width=e->width,.height=e->height
+  };
+  memcpy(&job.camera,w->c,sizeof(BsCamera));
+  char message[256];
+  return shafts_fn(BS_OPTIX_ABI,&job,message,sizeof message)!=0;
+}
+
+bool pt_optix_upscale_plate(const V4 *src,unsigned sw,unsigned sh,V4 *dst,unsigned dw,unsigned dh,bool zero_w) {
+  if (!gpu_grade_enabled()) return false;
+  pthread_once(&once,load);
+  if (!upscale_fn || !src || !dst || !sw || !sh || !dw || !dh) return false;
+  RtUpscaleJob job={.src=(const BsCamVec4 *)src,.dst=(BsCamVec4 *)dst,.sw=sw,.sh=sh,.dw=dw,.dh=dh,.zero_w=zero_w?1u:0u};
+  char message[256];
+  return upscale_fn(BS_OPTIX_ABI,&job,message,sizeof message)!=0;
+}
+
+bool pt_optix_grade_bgra(const V4 *src,unsigned w,unsigned h,const float *g,uint32_t seed,uint8_t *bgra) {
+  if (!gpu_grade_enabled()) return false;
+  pthread_once(&once,load);
+  if (!grade_fn || !src || !g || !bgra || !w || !h) return false;
+  RtGradeJob job={.src=(const BsCamVec4 *)src,.bgra=bgra,.width=w,.height=h,.seed=seed,.stellar=0u};
+  memcpy(job.g,g,sizeof job.g);
+  char message[256];
+  return grade_fn(BS_OPTIX_ABI,&job,message,sizeof message)!=0;
 }
 #endif

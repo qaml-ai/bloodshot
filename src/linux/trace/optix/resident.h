@@ -40,7 +40,21 @@ typedef struct {
   BsCamera temp_cam;
   uint32_t temp_w,temp_h,temp_draws_n,temp_hist_idx,temp_frame_seq;
   uint64_t temp_bank_id,temp_bank_ver;
-  bool temp_valid,restir_valid,guide_valid;
+  float temp_prev_tick;
+  bool temp_valid,restir_valid,guide_valid,temp_has_tick;
+  // Opt-in GPU volumetric transport resident buffers (keyed by vol_key / fire_key).
+  uint64_t vol_key,fire_key;
+  uint32_t vol_grid_count;
+  Allocation vol_data_buf,vol_bounds_buf,vol_grids_buf,null_vols_buf;
+  CUarray *vol_arrays;
+  CUtexObject *vol_tex;
+  uint32_t vol_tex_count;
+  Allocation fire_heat0_buf,fire_heat1_buf,fire_scatter_buf,fire_coal_buf,shafts_buf;
+  Allocation grade_up_tmp,grade_glow,grade_ap,grade_kern,grade_stats;
+  CUarray fire_arr[3];
+  CUtexObject fire_tex[3];
+  uint32_t fire_tex_dim[3];
+  RtLaunch last_vol_launch;
 } Resident;
 
 static bool matches(Snapshot s,const void *p,size_t bytes) {
@@ -114,6 +128,29 @@ static void release_scene(Resident *s) {
   drop_alloc(&s->restir_buf[1]);
   drop_alloc(&s->guide_grid[0]);
   drop_alloc(&s->guide_grid[1]);
+  drop_alloc(&s->vol_data_buf);
+  drop_alloc(&s->vol_bounds_buf);
+  drop_alloc(&s->vol_grids_buf);
+  drop_alloc(&s->null_vols_buf);
+  for (uint32_t i=0;i<s->vol_tex_count;i++) {
+    if (s->vol_tex && s->vol_tex[i]) cuTexObjectDestroy(s->vol_tex[i]);
+    if (s->vol_arrays && s->vol_arrays[i]) cuArrayDestroy(s->vol_arrays[i]);
+  }
+  free(s->vol_tex); free(s->vol_arrays);
+  for (int i=0;i<3;i++) {
+    if (s->fire_tex[i]) cuTexObjectDestroy(s->fire_tex[i]);
+    if (s->fire_arr[i]) cuArrayDestroy(s->fire_arr[i]);
+  }
+  drop_alloc(&s->fire_heat0_buf);
+  drop_alloc(&s->fire_heat1_buf);
+  drop_alloc(&s->fire_scatter_buf);
+  drop_alloc(&s->fire_coal_buf);
+  drop_alloc(&s->shafts_buf);
+  drop_alloc(&s->grade_up_tmp);
+  drop_alloc(&s->grade_glow);
+  drop_alloc(&s->grade_ap);
+  drop_alloc(&s->grade_kern);
+  drop_alloc(&s->grade_stats);
   if (s->compact_size) cuMemFree(s->compact_size);
   if (s->sobol) cuMemFree(s->sobol);
   if (s->energy) cuMemFree(s->energy);

@@ -180,12 +180,48 @@ priv fn stills_fetch_keyframe<Rig: Painter>(
     slot
 }
 
+priv fn parse_stills_warmup_from_env(opts_cli: FilmCli) -> u64 fails { Error } {
+    let .Some(raw) = opts_cli.params_json else { return 0u64 }
+    let (_, env_raw) = split_resume_payload(raw)
+    let key = "\"BLOODSHOT_OPTIX_WARMUP\":\""
+    let .Some(ix) = (try { .Some(env_raw.find(key)?) } catch { NotFound { .. } => .None }) else {
+        return 0u64
+    }
+    let start = ix + key.len()
+    let tail = env_raw[start..env_raw.len()]
+    let .Some(end_rel) = (try { .Some(tail.find("\"")?) } catch { NotFound { .. } => .None }) else {
+        return 0u64
+    }
+    let val = tail[0..end_rel]
+    if val == "0" { return 0u64 }
+    if val == "1" { return 1u64 }
+    if val == "2" { return 2u64 }
+    if val == "3" { return 3u64 }
+    if val == "4" { return 4u64 }
+    fail err(ErrorKind.Cli, "invalid BLOODSHOT_OPTIX_WARMUP '$val' (expected 0..4)")
+}
+
+priv fn stills_warmup_start(scene_cuts: [u64], fps: Fps, frame: u64, warmup: u64) -> u64 {
+    if warmup == 0u64 || frame == 0u64 { return frame }
+    let shot = ShotWindow.at(scene_cuts, frame_to_ns(frame, fps))
+    let first = frame
+    let rem = warmup
+    while rem > 0u64 && first > 0u64 {
+        let prev = first - 1u64
+        if frame_to_ns(prev, fps) < shot.first_ns { break }
+        first = prev
+        rem -= 1u64
+    }
+    first
+}
+
 priv fn run_cli_stills<Rig: Painter>(
     scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, shutter_ranges: [ShutterRange], opts_cli: FilmCli, dir: str,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host, TextHost } fails { Error } {
     let total_f = total_frames_for(scene.duration_ns, spec.fps)
     let frames = pick_frames(opts_cli.at, spec.fps, total_f)?
     let (interp_step, cut_thresh) = parse_stills_interp_env()?
+    let warmup_n = parse_stills_warmup_from_env(opts_cli)?
     try { std.sys.Fs.make_dir_all(dir)? } catch {
         std.sys.IoError { .. } => fail err(ErrorKind.Io, "failed to create stills directory '$dir'")
     }
@@ -215,6 +251,7 @@ priv fn run_cli_stills<Rig: Painter>(
         let kf_lru = 0u64
         let out_w = output.width_px.to_u64()
         let out_h = output.height_px.to_u64()
+        let last_rendered: Option<u64> = .None
         for frame in frames {
             let before = std.sys.Clock.now()
             let path = "$dir/f$frame.png"
@@ -252,6 +289,19 @@ priv fn run_cli_stills<Rig: Painter>(
                 }
             } else {
                 let dst = std.buf.slice_mut<u8>(mut pixels, 0, size)
+                if warmup_n > 0u64 && sheet.columns == 0 && !opts_cli.negative && !output.deep {
+                    let contiguous = match last_rendered {
+                        .Some(prev_f) => frame > 0u64 && prev_f + 1u64 == frame
+                        .None => false
+                    }
+                    if !contiguous {
+                        let wf_start = stills_warmup_start(scene.cuts.view_of(), spec.fps, frame, warmup_n)
+                        for wf in wf_start..frame {
+                            let wblur = blur_for_frame(blur, shutter_ranges, wf)
+                            reader.read_bgra(scene, wf, wblur, mut dst)?
+                        }
+                    }
+                }
                 if sheet.columns > 0 {
                     let scratch = std.buf.slice_mut<u8>(mut tile, 0, tile_size)
                     reader.read_sheet(scene, frame, frame_blur, sheet, mut scratch, mut dst)?
@@ -260,6 +310,7 @@ priv fn run_cli_stills<Rig: Painter>(
                 } else {
                     reader.read_bgra(scene, frame, frame_blur, mut dst)?
                 }
+                last_rendered = .Some(frame)
             }
             if reader.window.late_flush {
                 std.sys.Stdio.eprintln("stills: frame $frame outlived the UI offscreen GPU wait and was drained to completion")

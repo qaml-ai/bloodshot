@@ -334,3 +334,6 @@ static __device__ Sample path(Ray ray,float3 forward,unsigned pixel,Net net,BsCa
 }
 
 #include "film.cu.inc"
+#include "vol_air.cu.inc"
+#include "vol_medium.cu.inc"
+#include "vol_shafts.cu.inc"

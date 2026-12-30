@@ -1,0 +1,215 @@
+/// Linux OptiX native GPU volumetric transport (`BLOODSHOT_OPTIX_GPU_VOLUMES=1`):
+/// verifies parity against CPU reference, byte-identical replay, and clean CPU/host
+/// fallback for unsupported refractive media across `Vol3D`/`Medium3D`, `Fog`/`Air3D`
+/// shafts, and `Plume3D` fire/soot.
+namespace bloodshot
+
+priv fn optix_vol_medium_scene(refractive: bool) -> (Geometry3D, Scene3D) fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let cube = g.add(v3d_cube())
+    let vol = Vol3D.new(16u32, 16u32, 16u32)?
+    for z in 0u32..16u32 {
+        for y in 0u32..16u32 {
+            for x in 0u32..16u32 {
+                let fx = (x.to_f32() + 0.5) / 16.0 - 0.5
+                let fy = (y.to_f32() + 0.5) / 16.0 - 0.5
+                let fz = (z.to_f32() + 0.5) / 16.0 - 0.5
+                let r2 = fx * fx + fy * fy + fz * fz
+                let d = if r2 < 0.20 { (1.0 - r2 / 0.20) * 0.9 } else { 0.0 }
+                let em = if r2 < 0.05 { (1.0 - r2 / 0.05) * 0.7 } else { 0.0 }
+                vol.set(x, y, z, (d, d * 0.6, em, 1.0))
+            }
+        }
+    }
+    let medium = Medium3D {
+        volume: g.volume(vol, VolFormat3D.Rgba16Float)?,
+        majorant: 3.5,
+        sigma_s_scale: 1.8,
+        sigma_a_scale: v3(0.45, 0.55, 0.65),
+        emit_scale: 1.5,
+        emit_color: v3(1.0, 0.45, 0.14),
+        phase_g: 0.45,
+        light_sampling: true,
+    }
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.6, 3.6), target: v3(0.0, 0.35, 0.0), focus_distance: 3.6, fov_y_deg: 36.0 },
+        Trace3D {
+            sample_key: .Some(701u64), spp: 16u32, min_spp: 16u32,
+            bounces: 4u32, denoise_passes: 0u32, adaptive_error: 0.0,
+            environment: v3(0.05, 0.06, 0.09), zenith: v3(0.14, 0.19, 0.28), dome_power: 1.0,
+        },
+    )
+    s.area_light(panel, v3(2.0, 2.8, 1.8), v3(0.0, 0.4, 0.0), v3(0.0, 1.0, 0.0),
+        1.5, 1.2, v3(16.0, 14.5, 12.5))
+    s.instance(panel, Transform3D.at(v3(0.0, -0.4, 0.0)).pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.28, 0.30, 0.34), roughness: 0.65 })
+    s.instance(cube, Transform3D.at(v3(0.0, 0.45, 0.0)).scaled(1.1, 1.1, 1.1),
+        Material3D {
+            ior: if refractive { 1.45 } else { 1.0 },
+            transmission: 1.0,
+            roughness: 0.05,
+            medium,
+        })
+    (move g, move s)
+}
+
+priv fn optix_vol_fog_air_scene() -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.45, 3))
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.8, 4.2), target: v3(0.0, 0.3, 0.0), focus_distance: 4.2, fov_y_deg: 36.0 },
+        Trace3D {
+            sample_key: .Some(702u64), spp: 16u32, min_spp: 16u32,
+            bounces: 3u32, denoise_passes: 0u32, adaptive_error: 0.0,
+            environment: v3(0.04, 0.05, 0.08), zenith: v3(0.12, 0.16, 0.24), dome_power: 1.0,
+            air: Air3D {
+                sigma_s: 0.05, sigma_a: 0.01, g: 0.65,
+                distance: 10.0, steps: 12u32, equiangular: true, bilateral: true,
+            },
+            fog: Fog {
+                density: 0.05, color: v3(0.22, 0.28, 0.38), height_falloff: 0.35, base_y: -0.4,
+                max_opacity: 0.65, sky_distance_m: 14.0, variation: 0.35,
+            },
+        },
+    )
+    s.spot(panel, Spot3D {
+        center: v3(-1.4, 2.8, 0.8), aim: v3(0.1, 0.0, 0.0),
+        radiance: v3(28.0, 22.0, 15.0), outer_deg: 28.0, inner_deg: 12.0, scatter: 1.5,
+    })
+    s.instance(panel, Transform3D.at(v3(0.0, -0.4, 0.0)).pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0),
+        Material3D { albedo: v3(0.26, 0.28, 0.32), roughness: 0.7 })
+    s.instance(ball, Transform3D.at(v3(0.2, 0.2, -0.3)),
+        Material3D { albedo: v3(0.65, 0.42, 0.28), roughness: 0.4 })
+    (move g, move s)
+}
+
+priv fn optix_vol_plume_scene() -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.4, 3.8), target: v3(0.0, 0.1, 0.0), focus_distance: 3.8, fov_y_deg: 36.0 },
+        Trace3D {
+            sample_key: .Some(703u64), spp: 16u32, min_spp: 16u32,
+            bounces: 3u32, denoise_passes: 0u32, adaptive_error: 0.0,
+            environment: v3(0.03, 0.04, 0.06), zenith: v3(0.08, 0.11, 0.18), dome_power: 1.0,
+            air: Air3D { bounds: .Some(AirBox3D { center: v3(0.0, 0.15, 0.0), half_size: v3(1.1, 1.1, 1.0) }) },
+        },
+    )
+    s.plume(panel, Plume3D {
+        base: v3(0.0, -0.55, 0.0), radius: 0.36, height: 1.25, age_s: 0.95,
+        radiance: v3(12.0, 7.5, 1.5), soot: 0.9, resolution: 48u32, turbulence: 0.55,
+    })
+    s.instance(panel, Transform3D.at(v3(0.0, -0.6, 0.0)).pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.26, 0.28, 0.32), roughness: 0.65 })
+    (move g, move s)
+}
+
+priv fn optix_vol_spawn(role: str, extra: [(str, str)]) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let pairs: Vec<(str, str)> = [
+        ("BLOODSHOT_LINUX_VOL_ROLE", role.clone()),
+        ("BLOODSHOT_GPU_INFO", "1"),
+        ("VK_DRIVER_FILES", "/nonexistent-bloodshot-icd.json"),
+        ("VK_ICD_FILENAMES", "/nonexistent-bloodshot-icd.json"),
+    ]
+    for (k, v) in extra { pairs.push((k.clone(), v.clone())) }
+    let out = reexec_self_with_env(
+        [
+            "BLOODSHOT_OPTIX_ROLE", "BLOODSHOT_LINUX_AOV_ROLE", "BLOODSHOT_LINUX_WF_ROLE",
+            "BLOODSHOT_LINUX_EXP_ROLE", "BLOODSHOT_OPTIX_GPU_VOLUMES", "BLOODSHOT_OPTIX_VOL_TEX",
+            "BLOODSHOT_OPTIX_VOL_REGS", "BLOODSHOT_OPTIX_WAVEFRONT", "BLOODSHOT_DENOISE",
+            "BLOODSHOT_SPP", "BLOODSHOT_BOUNCES", "BLOODSHOT_TRACE", "BLOODSHOT_TRACE_SCALE",
+        ],
+        pairs.view_of(),
+    )?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("OptiX volume $role failed: ${out.stdout} ${out.stderr}")
+        fail err(ErrorKind.Host, "OptiX volume child $role failed")
+    }
+    out.stderr
+}
+
+priv fn optix_vol_child(role: str) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = "target/optix_vol"
+    if role == "med_cpu" || role == "med_gpu" || role == "med_gpu2" {
+        let (g, s) = optix_vol_medium_scene(false)?
+        oidn_write_f32s("$dir/$role.bin", v3d_trace(g, s, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "fog_cpu" || role == "fog_gpu" {
+        let (g, s) = optix_vol_fog_air_scene()
+        oidn_write_f32s("$dir/$role.bin", trace_size(g, s, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "plume_cpu" || role == "plume_gpu" {
+        let (g, s) = optix_vol_plume_scene()
+        oidn_write_f32s("$dir/$role.bin", trace_size(g, s, 64u32, 64u32)?.view_of())?
+        return
+    }
+    if role == "fallback_cpu" || role == "fallback_gpu" {
+        let (g, s) = optix_vol_medium_scene(true)?
+        oidn_write_f32s("$dir/$role.bin", v3d_trace(g, s, 48u32, 48u32)?.view_of())?
+        return
+    }
+    fail err(ErrorKind.Host, "unknown OptiX volume role $role")
+}
+
+test "bloodshot.gpu: Linux OptiX native GPU volumes match CPU reference, replay identically, and fall back safely" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if std.sys.Env.var("BLOODSHOT_LINUX_VOL_ROLE") is .Some(role) {
+            optix_vol_child(role)?
+            return
+        }
+        if std.sys.Env.var("BLOODSHOT_OPTIX_LIB").is_none() { return }
+        let dir = "target/optix_vol"
+        let _ = linux_aov_remove_dir(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = linux_aov_remove_dir(dir) }
+
+        let _ = optix_vol_spawn("med_cpu", [("BLOODSHOT_TRACE", "cpu")])?
+        let med_log = optix_vol_spawn("med_gpu", [("BLOODSHOT_TRACE", "optix"), ("BLOODSHOT_OPTIX_GPU_VOLUMES", "1")])?
+        let _ = optix_vol_spawn("med_gpu2", [("BLOODSHOT_TRACE", "optix"), ("BLOODSHOT_OPTIX_GPU_VOLUMES", "1")])?
+        assert med_log.contains("device shading+volumes")
+
+        let _ = optix_vol_spawn("fog_cpu", [("BLOODSHOT_TRACE", "cpu")])?
+        let fog_log = optix_vol_spawn("fog_gpu", [("BLOODSHOT_TRACE", "optix"), ("BLOODSHOT_OPTIX_GPU_VOLUMES", "1")])?
+        assert fog_log.contains("device shading+volumes")
+
+        let _ = optix_vol_spawn("plume_cpu", [("BLOODSHOT_TRACE", "cpu")])?
+        let plume_log = optix_vol_spawn("plume_gpu", [("BLOODSHOT_TRACE", "optix"), ("BLOODSHOT_OPTIX_GPU_VOLUMES", "1")])?
+        assert plume_log.contains("device shading+volumes")
+
+        // Refractive heterogeneous medium (ior=1.45) must fall back cleanly to host shading.
+        let _ = optix_vol_spawn("fallback_cpu", [("BLOODSHOT_TRACE", "cpu")])?
+        let fb_log = optix_vol_spawn("fallback_gpu", [("BLOODSHOT_TRACE", "optix"), ("BLOODSHOT_OPTIX_GPU_VOLUMES", "1")])?
+        assert fb_log.contains("host shading")
+
+        let med_cpu = oidn_read_f32s("$dir/med_cpu.bin")?
+        let med_gpu = oidn_read_f32s("$dir/med_gpu.bin")?
+        let med_gpu2 = oidn_read_f32s("$dir/med_gpu2.bin")?
+        assert linux_light_tree_bits_eq(med_gpu.view_of(), med_gpu2.view_of())
+        let smed = oidn_stats(med_gpu.view_of(), med_cpu.view_of(), 64u32, 64u32)
+        assert smed.all_finite && smed.non_neg && smed.mean_l > 0.05 && smed.rmse < 0.06
+
+        let fog_cpu = oidn_read_f32s("$dir/fog_cpu.bin")?
+        let fog_gpu = oidn_read_f32s("$dir/fog_gpu.bin")?
+        let sfog = oidn_stats(fog_gpu.view_of(), fog_cpu.view_of(), 64u32, 64u32)
+        assert sfog.all_finite && sfog.non_neg && sfog.mean_l > 0.05 && sfog.rmse < 0.06
+
+        let pl_cpu = oidn_read_f32s("$dir/plume_cpu.bin")?
+        let pl_gpu = oidn_read_f32s("$dir/plume_gpu.bin")?
+        let spl = oidn_stats(pl_gpu.view_of(), pl_cpu.view_of(), 64u32, 64u32)
+        assert spl.all_finite && spl.non_neg && spl.mean_l > 0.05 && spl.rmse < 0.06
+
+        let fb_cpu = oidn_read_f32s("$dir/fallback_cpu.bin")?
+        let fb_gpu = oidn_read_f32s("$dir/fallback_gpu.bin")?
+        let sfb = oidn_stats(fb_gpu.view_of(), fb_cpu.view_of(), 48u32, 48u32)
+        assert sfb.all_finite && sfb.non_neg && sfb.rmse < 0.04
+    }
+}

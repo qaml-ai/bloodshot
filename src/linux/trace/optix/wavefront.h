@@ -267,7 +267,7 @@ static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t
       .active_lp = need_compact ? (uint32_t *)(base + o_alp) : NULL,
       .cur_res = cur_res, .prev_res = prev_res,
       .guide_read = guide_read, .guide_write = guide_write, .guide_cell = guide_cell,
-      .wf_flags = wf_flags,
+      .wf_flags = wf_flags, .restir_m = wf_restir_m(),
     };
   }
   return true;
@@ -289,8 +289,9 @@ static bool wf_emit_wave(Request *r, WfPipeline *wfp, CUfunction sh_d0, CUfuncti
   void *d0_args[] = {&q, &tx, &ty, &tw, &th, &sbase, &sbatch};
   CUDA(cuLaunchKernel(sh_d0, blk_w, 1, 1, 256, 1, 1, 0, st, d0_args, NULL));
   if (limit > 0u) {
-    CUdeviceptr tp_s0 = s->wf_tparams.ptr + dp_base * sizeof(WfTraceParams);
-    OPTIX(optixLaunch(wfp->pipeline, st, tp_s0, sizeof(WfTraceParams),
+    // Use tp_d0 (carrying this tile's tile_x/tile_y/tw/th/sample_base) so wf_shadow_commit
+    // confirms ReSTIR-DI reservoir visibility at the true pixel coordinates.
+    OPTIX(optixLaunch(wfp->pipeline, st, tp_d0, sizeof(WfTraceParams),
                       &wfp->shadow_sbt, wpaths, 1, 1));
     void *nd[] = {&q};
     CUDA(cuLaunchKernel(g_wf.next_depth, 1, 1, 1, 32, 1, 1, 0, st, nd, NULL));
@@ -448,7 +449,8 @@ static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigi
   if (!wf_temporal_prepare(r, f, d, use_restir, use_guide, &cur_res, &prev_res,
                            &guide_read, &guide_write, &guide_cell))
     return false;
-  if (use_temp || use_restir || use_guide)
+  if ((use_temp || use_restir || use_guide) && s->temp_has_tick &&
+      d_local.camera.temporal.x == s->temp_prev_tick)
     d_local.camera.temporal.x += (float)s->temp_frame_seq;
   float jx = 0.f, jy = 0.f;
   if (wf_taau_enabled()) wf_halton_jitter(s->temp_frame_seq, &jx, &jy);
@@ -545,5 +547,5 @@ static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigi
   if (!wf_emit_tiles(r, d, s, rigid, spp, limit, tdim, batch_max, single_pass,
                      use_compact, pilot_spp, compact_tol, n_depths, sort_mode, n_streams, qs))
     return false;
-  return wf_temporal_finish(r, d, use_restir, use_guide);
+  return wf_temporal_finish(r, d, d_in->camera.temporal.x, use_restir, use_guide);
 }

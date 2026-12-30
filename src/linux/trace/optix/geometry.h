@@ -28,8 +28,9 @@ static RtMatrix matrix(Pose p) {
   }};
 }
 
-static unsigned motion_keys(const Object *o) {
-  if (!o->moves || !o->mask) return 0;
+static unsigned motion_keys(const World *w,const Object *o) {
+  if (!o->moves) return 0;
+  if (!o->mask && !((w->med_analytic || w->med_all_boxes) && o->ext && o->ext->medium_id)) return 0;
   return o->m.close_origin.w==BS_MOTION_SRT ? BS_MOTION_SRT_KEYS : 2;
 }
 
@@ -45,7 +46,7 @@ static const char *geometry_packet(const World *w,RtFrame *f,RtGeometry *g,RtDra
   size_t keys=0,extra=0,words=b->packed_nv;
   for (unsigned i=0;i<w->count;i++) {
     const Object *o=w->objects+i;
-    keys+=motion_keys(o);
+    keys+=motion_keys(w,o);
     if (o->canopy) {
       words+=8*bank_vertices(o->canopy->span.count);
       if (words>UINT32_MAX) return "Scene3D canopy exceeds OptiX vertex range";
@@ -95,8 +96,8 @@ static const char *geometry_packet(const World *w,RtFrame *f,RtGeometry *g,RtDra
     const Object *o=w->objects+i;
     RtInstance *it=g->instances+i;
     it->mesh=o->mesh;
-    it->mask=o->mask;
-    it->null_medium=o->null_med;
+    it->mask=(f->gpu_volumes && o->null_med) ? 0u : o->mask;
+    it->null_medium=(f->gpu_volumes && o->null_med) ? 0u : o->null_med;
     it->alpha=pt_alpha_binding(&o->m)!=0.f;
     if (o->canopy) {
       Span s=o->canopy->span;
@@ -109,16 +110,16 @@ static const char *geometry_packet(const World *w,RtFrame *f,RtGeometry *g,RtDra
       f->ns+=4;
     }
     it->transform=matrix(o->open);
-    it->keys=motion_keys(o);
-    if (it->keys) {
-      it->motion=g->motion+next;
+    unsigned mkeys=motion_keys(w,o);
+    if (mkeys) {
+      if (it->mask) { it->keys=mkeys; it->motion=g->motion+next; }
       draws[i].motion_offset=next;
-      draws[i].motion_keys=it->keys;
+      draws[i].motion_keys=mkeys;
       // Reuse the CPU's sampled SLERP matrices. Native SRT interpolation
       // would follow a different trajectory between the nine keyframes.
-      for (unsigned k=0;k<it->keys;k++) {
-        Pose p=it->keys==2 ? (k ? o->close : o->open)
-          : srt_pose_key(o->open,o->close,(float)k/(it->keys-1));
+      for (unsigned k=0;k<mkeys;k++) {
+        Pose p=mkeys==2 ? (k ? o->close : o->open)
+          : srt_pose_key(o->open,o->close,(float)k/(mkeys-1));
         g->motion[next++]=matrix(p);
       }
     }

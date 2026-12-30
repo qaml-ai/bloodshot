@@ -170,8 +170,8 @@ static __device__ bool wf_project_cam(const BsCamera &c, uint32_t w, uint32_t h,
 }
 
 // --- GPU ReSTIR-DI: M=8 stratified RIS + analytic temporal reservoir reuse ---
-static __device__ DirectSample wf_direct_eval_u(const Surface &s, const Bsdf &b, float3 wo,
-                                                float a, float v, float pick, bool last) {
+static __device__ __noinline__ DirectSample wf_direct_eval_u(const Surface &s, const Bsdf &b, float3 wo,
+                                                             float a, float v, float pick, bool last) {
   DirectSample out = {};
   float3 wi, emission;
   float pdf, end = FLT_MAX, specular = 1.f;
@@ -234,17 +234,87 @@ static __device__ DirectSample wf_direct_eval_u(const Surface &s, const Bsdf &b,
 static __device__ float wf_u01(unsigned h) { return ((hash32(h) >> 9u) + 0.5f) * 0x1p-23f; }
 static __device__ float wf_lum(float3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
 
-static __device__ DirectSample wf_direct_restir(const Surface &f, const Bsdf &b, float3 wo,
-                                                Net net, unsigned pixel, unsigned hid, float gz,
-                                                bool last, const WfQueues &q) {
-  constexpr unsigned M = 8u;
+static __device__ bool wf_restir_valid_nb(WfReservoir pr, unsigned hid, float pz,
+                                          float3 pn, float rough, float alb_l,
+                                          float3 &out_n, unsigned &out_m) {
+  unsigned pm = pr.m_id & 0x3Fu;
+  unsigned pr_r5 = (pr.m_id >> 6u) & 0x1Fu;
+  unsigned pr_a5 = (pr.m_id >> 11u) & 0x1Fu;
+  unsigned pid = pr.m_id >> 16u;
+  if (!pm || pid != hid || !isfinite(pr.w)) return false;
+  if (fabsf(pr.z - pz) > 0.045f * fmaxf(pz, 0.01f)) return false;
+  if (fabsf((float)pr_r5 * (1.f / 31.f) - rough) > 0.16f) return false;
+  float pa = (float)pr_a5 * (1.f / 31.f);
+  if (fabsf(pa - sqrtf(saturate(alb_l))) > 0.16f) return false;
+  out_n = wf_unpack_nrm(pr.n_pack);
+  if (dot(out_n, pn) < 0.90f) return false;
+  out_m = pm;
+  return true;
+}
+
+static __device__ void wf_restir_spiral(unsigned idx, int &dx, int &dy) {
+  int8_t ox = 0, oy = 0;
+  switch (idx) {
+    case 1u: ox = 1; oy = 0; break;
+    case 2u: ox = -1; oy = 0; break;
+    case 3u: ox = 0; oy = 1; break;
+    case 4u: ox = 0; oy = -1; break;
+    case 5u: ox = 2; oy = 1; break;
+    case 6u: ox = -2; oy = -1; break;
+    case 7u: ox = 1; oy = -2; break;
+    case 8u: ox = -1; oy = 2; break;
+    case 9u: ox = 2; oy = -2; break;
+    case 10u: ox = -2; oy = 2; break;
+    case 11u: ox = 0; oy = 3; break;
+    default: break;
+  }
+  dx = (int)ox; dy = (int)oy;
+}
+
+static __device__ __noinline__ DirectSample wf_direct_restir(const Surface &f, const Bsdf &b, float3 wo,
+                                                             float rough, float alb_l, Net net, unsigned pixel,
+                                                             unsigned hid, float gz, bool last,
+                                                             WfReservoir *cur_res, const WfReservoir *prev_res,
+                                                             unsigned restir_m) {
+  unsigned M = restir_m ? restir_m : 8u;
   unsigned rseed = hash32(net.seed ^ (net.sample * 0x9e3779b9u) ^ 0x51ed270bu);
   DirectSample best_ds = {};
   float best_ua = 0.f, best_uv = 0.f, best_up = 0.f, best_phat = 0.f, wsum = 0.f;
-  for (unsigned m = 0u; m < M; ++m) {
+  float inv_m = 1.f / (float)M;
+  // Probe temporal neighbor first so we know immediately whether to run M (temporal hit)
+  // or 2*M (disocclusion / cut / frame-0 boost) fresh RIS candidates in ONE single loop!
+  WfReservoir pr = {};
+  float3 pp = f.point, prev_n = f.n;
+  unsigned pm = 0u;
+  bool found_nb = false;
+  if (prev_res && g_temp.prev_draws && hid < 0xFFFFu) {
+    float3 pn;
+    pp = wf_prev_world_pos(f.point, hid, g_temp, f.n, pn);
+    float sx, sy, pz;
+    if (wf_project_cam(g_temp.prev_cam, frame.width, frame.height, pp, sx, sy, pz)) {
+      int qx0 = (int)sx, qy0 = (int)sy;
+      int w_i = (int)frame.width, h_i = (int)frame.height;
+      unsigned primary_tap = net.sample == 0u ? 0u : (1u + ((net.sample + (rseed & 7u)) % 11u));
+      unsigned n_taps = primary_tap == 0u ? 1u : 2u;
+      for (unsigned ti = 0u; ti < n_taps && !found_nb; ++ti) {
+        int dx = 0, dy = 0;
+        wf_restir_spiral(ti == 0u ? primary_tap : 0u, dx, dy);
+        int qx = qx0 + dx, qy = qy0 + dy;
+        if (qx < 0 || qx >= w_i || qy < 0 || qy >= h_i) continue;
+        WfReservoir cand_r = prev_res[(unsigned)qy * frame.width + (unsigned)qx];
+        if (wf_restir_valid_nb(cand_r, hid, pz, pn, rough, alb_l, prev_n, pm)) {
+          pr = cand_r;
+          found_nb = true;
+        }
+      }
+    }
+  }
+  unsigned n_fresh = found_nb ? M : (M * 2u);
+  for (unsigned m = 0u; m < n_fresh; ++m) {
+    unsigned stratum = m < M ? m : (m - M);
     float ua = wf_u01(rseed + m * 4u + 1u);
     float uv = wf_u01(rseed + m * 4u + 2u);
-    float up = ((float)m + wf_u01(rseed + m * 4u + 3u)) * (1.f / (float)M);
+    float up = ((float)stratum + wf_u01(rseed + m * 4u + 3u)) * inv_m;
     DirectSample cand = wf_direct_eval_u(f, b, wo, ua, uv, up, last);
     float phat = cand.ok ? wf_lum(cand.rad) : 0.f;
     if (phat > 0.f) {
@@ -254,43 +324,62 @@ static __device__ DirectSample wf_direct_restir(const Surface &f, const Bsdf &b,
       }
     }
   }
-  float cur_w = (best_ds.ok && best_phat > 0.f) ? (wsum / ((float)M * best_phat)) : 0.f;
-  unsigned total_m = M;
-  // Temporal reservoir reuse (visibility-verified: prev_res.w > 0 only if shadow ray passed).
-  if (q.prev_res && g_temp.prev_draws) {
-    float3 pn;
-    float3 pp = wf_prev_world_pos(f.point, hid, g_temp, f.n, pn);
-    float sx, sy, pz;
-    if (wf_project_cam(g_temp.prev_cam, frame.width, frame.height, pp, sx, sy, pz)) {
-      unsigned qx = (unsigned)sx, qy = (unsigned)sy;
-      WfReservoir pr = q.prev_res[qy * frame.width + qx];
-      unsigned pm = pr.m_id & 0xFFu, pid = pr.m_id >> 8u;
-      if (pm > 0u && pid == hid && pr.w > 0.f && isfinite(pr.w) &&
-          fabsf(pr.z - pz) <= 0.05f * fmaxf(pz, 0.01f) &&
-          dot(wf_unpack_nrm(pr.n_pack), pn) >= 0.90f) {
-        unsigned cm = pm > 16u ? 16u : pm;
-        DirectSample pds = wf_direct_eval_u(f, b, wo, pr.ua, pr.uv, pr.upick, last);
-        float p_phat = pds.ok ? wf_lum(pds.rad) : 0.f;
-        float c_wt = cur_w * best_phat * (float)M;
-        float p_wt = pr.w * p_phat * (float)cm;
-        float sum_wt = c_wt + p_wt;
-        total_m = M + cm;
-        if (sum_wt > 0.f) {
-          if (wf_u01(rseed + 61u) * sum_wt < p_wt) {
-            best_ds = pds; best_ua = pr.ua; best_uv = pr.uv; best_up = pr.upick; best_phat = p_phat;
-          }
-          cur_w = best_phat > 0.f ? (sum_wt / ((float)total_m * best_phat)) : 0.f;
-        }
+  float cur_w = (best_ds.ok && best_phat > 0.f) ? (wsum / ((float)n_fresh * best_phat)) : 0.f;
+  unsigned total_m = n_fresh;
+  // Exact Pairwise MIS temporal merge (including occluded pr.w <= 0 reservoirs as valid
+  // zero-radiance samples with weight cm so visibility reuse introduces zero brightness bias).
+  if (found_nb) {
+    unsigned max_cm = rough < 0.12f ? 4u : (rough < 0.28f ? 6u : 8u);
+    unsigned cm = pm > max_cm ? max_cm : pm;
+    float pr_w = (pr.w > 0.f && pr.phat > 0.f) ? pr.w : 0.f;
+    DirectSample pds = {};
+    float p_c_of_q = 0.f;
+    if (pr_w > 0.f) {
+      pds = wf_direct_eval_u(f, b, wo, pr.ua, pr.uv, pr.upick, last);
+      p_c_of_q = pds.ok ? wf_lum(pds.rad) : 0.f;
+    }
+    float p_q_of_c = best_phat;
+    if (best_ds.ok && best_phat > 0.f) {
+      Surface prev_s = {pp, prev_n, prev_n, f.local, f.tangent, pp, f.front};
+      float3 prev_wo = unit(xyz(g_temp.prev_cam.eye) - pp);
+      if (dot(prev_wo, prev_n) > 0.f) {
+        DirectSample cds_p = wf_direct_eval_u(prev_s, b, prev_wo, best_ua, best_uv, best_up, last);
+        p_q_of_c = cds_p.ok ? wf_lum(cds_p.rad) : 0.f;
+      } else {
+        p_q_of_c = 0.f;
       }
     }
+    float mc_den = (float)M * best_phat + (float)cm * p_q_of_c;
+    float mq_den = (float)M * p_c_of_q + (float)cm * pr.phat;
+    float m_c = mc_den > 1.e-12f ? (((float)M * best_phat) / mc_den) : 1.f;
+    float m_q = (pr_w > 0.f && mq_den > 1.e-12f) ? (((float)cm * pr.phat) / mq_den) : 0.f;
+    float w_c = m_c * best_phat * cur_w;
+    float w_q = m_q * p_c_of_q * pr_w;
+    float w_tot = w_c + w_q;
+    total_m = M + cm;
+    if (w_tot > 0.f) {
+      if (wf_u01(rseed + 61u) * w_tot < w_q) {
+        best_ds = pds; best_ua = pr.ua; best_uv = pr.uv; best_up = pr.upick; best_phat = p_c_of_q;
+      }
+      cur_w = best_phat > 0.f ? (w_tot / best_phat) : 0.f;
+    } else {
+      best_ds.ok = false;
+      cur_w = 0.f;
+    }
   }
-  if (q.cur_res && net.sample == 0u) {
+  if (cur_res && net.sample == 0u && hid < 0xFFFFu) {
     // Store negative w pending shadow visibility confirmation in wf_shadow_commit.
+    // Occluded shadow rays leave w <= 0, which the next frame treats as a valid zero-weight
+    // reservoir (pr_w = 0, pm > 0) so visibility filtering never biases direct illumination.
+    unsigned r5 = (unsigned)fminf(31.f, fmaxf(0.f, rough * 31.f + 0.5f));
+    unsigned a5 = (unsigned)fminf(31.f, fmaxf(0.f, sqrtf(saturate(alb_l)) * 31.f + 0.5f));
+    unsigned m_cap = total_m > 16u ? 16u : total_m;
     WfReservoir out_r = {best_ua, best_uv, best_up, (best_ds.ok && cur_w > 0.f) ? -cur_w : 0.f,
                          best_phat, gz,
-                         ((hid & 0x00FFFFFFu) << 8u) | (total_m > 24u ? 24u : total_m),
+                         ((hid & 0xFFFFu) << 16u) | ((a5 & 0x1Fu) << 11u) |
+                         ((r5 & 0x1Fu) << 6u) | (m_cap & 0x3Fu),
                          wf_pack_nrm(f.n)};
-    q.cur_res[pixel] = out_r;
+    cur_res[pixel] = out_r;
   }
   if (!best_ds.ok || !(cur_w > 0.f) || !isfinite(cur_w)) { best_ds.ok = false; return best_ds; }
   best_ds.rad = best_ds.rad * cur_w;
@@ -311,21 +400,21 @@ static __device__ unsigned wf_guide_bin(float3 d) {
   return (d.x >= 0.f ? 1u : 0u) | (d.y >= 0.f ? 2u : 0u) | (d.z >= 0.f ? 4u : 0u);
 }
 
-static __device__ void wf_guide_deposit(const WfQueues &q, float3 p, float3 dir, float3 rad) {
-  if (!q.guide_write) return;
+static __device__ void wf_guide_deposit(float *guide_write, float guide_cell, float3 p, float3 dir, float3 rad) {
+  if (!guide_write) return;
   float l = wf_lum(rad);
   if (!(l > 1.e-5f) || !isfinite(l)) return;
   float capped = fminf(l, 25.f);
-  unsigned c = wf_guide_cell(p, q.guide_cell);
-  atomicAdd(&q.guide_write[c * WfGuideBins + wf_guide_bin(dir)], capped);
+  unsigned c = wf_guide_cell(p, guide_cell);
+  atomicAdd(&guide_write[c * WfGuideBins + wf_guide_bin(dir)], capped);
 }
 
-static __device__ bool wf_guide_scatter(const WfQueues &q, float3 p, float3 n,
+static __device__ bool wf_guide_scatter(const float *guide_read, float guide_cell, float3 p, float3 n,
                                         float u0, float u1, float u2,
                                         float3 &wi, float &guide_pdf) {
-  if (!q.guide_read) return false;
-  unsigned c = wf_guide_cell(p, q.guide_cell);
-  const float *bins = q.guide_read + c * WfGuideBins;
+  if (!guide_read) return false;
+  unsigned c = wf_guide_cell(p, guide_cell);
+  const float *bins = guide_read + c * WfGuideBins;
   float w[8], sum = 0.f, mx = 0.f;
   for (unsigned b = 0u; b < 8u; ++b) {
     float3 ctr = make_float3((b & 1u) ? 0.577f : -0.577f,
@@ -351,12 +440,12 @@ static __device__ bool wf_guide_scatter(const WfQueues &q, float3 p, float3 n,
   return true;
 }
 
-static __device__ bool wf_guide_pdf_eval(const WfQueues &q, float3 p, float3 n,
+static __device__ bool wf_guide_pdf_eval(const float *guide_read, float guide_cell, float3 p, float3 n,
                                          float3 wi, float &guide_pdf) {
   guide_pdf = 0.f;
-  if (!q.guide_read) return false;
-  unsigned c = wf_guide_cell(p, q.guide_cell);
-  const float *bins = q.guide_read + c * WfGuideBins;
+  if (!guide_read) return false;
+  unsigned c = wf_guide_cell(p, guide_cell);
+  const float *bins = guide_read + c * WfGuideBins;
   float sum = 0.f, mx = 0.f, wb = 0.f;
   unsigned pick = wf_guide_bin(wi);
   for (unsigned b = 0u; b < 8u; ++b) {

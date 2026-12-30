@@ -464,7 +464,7 @@ pub fn FilmParams.finish(move p: FilmParams) -> Option<FilmCli> needs { std.sys.
     // Carry the canonical resolved parameter object (and, on --resume, any active renderer
     // env overrides) into `run_scene_cli` without adding a synthetic CLI flag to `FilmCli`
     // (whose `@derive(cli.Command)` exposes every field) or changing `run_scene_cli`'s `needs`.
-    opts.params_json = .Some(pack_resume_payload(resolved, if opts.resume { resume_env } else { "{}" }))
+    opts.params_json = .Some(pack_resume_payload(resolved, if opts.resume || opts.stills.is_some() { resume_env } else { "{}" }))
     opts.sets = []
     .Some(opts)
 }

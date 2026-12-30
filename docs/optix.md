@@ -32,7 +32,8 @@ Override `OPTIX_ROOT` (directory containing `include/optix.h`), `CUDA_HOME`
 (default `/usr/local/cuda`), `OPTIX_ARCH` (default `compute_89`) or `BLOOD_CC`
 (Clang with C23 `#embed`) as needed. Rebuild the module after changing its
 sources or shared ABI. It embeds `trace.optixir`, `wf_trace.optixir`,
-`wf_kernels.ptx`, and the CUDA à-trous `filter.ptx`, so the runtime only needs
+`wf_kernels.ptx`, the CUDA à-trous `filter.ptx`, and the CUDA post-OIDN
+`grade.ptx`, so the runtime only needs
 the module and driver in addition to the usual film dependencies. The loader
 resolves the absolute path once per process, or searches the system library
 path for `libbloodshot_optix.so` if unset.
@@ -143,9 +144,13 @@ megakernel techniques while leaving defaults unchanged:
 | `BLOODSHOT_OPTIX_HW_TEX` | `0`, `1` | `0` | Hardware `CUtexObject` 16× anisotropic `tex2DGrad` filtering for power-of-two wrapped textures (software fallback otherwise). Single-frame deterministic; ~0.9998 SSIM vs software EWA. |
 | `BLOODSHOT_OPTIX_SER` / `BLOODSHOT_OPTIX_SER_FREQ` | `0`..`3` / `1`..`8` | `2` / `1` | Megakernel (`WAVEFRONT=0`) SER policy: `3` adds material-class coherence hints and reorders every `FREQ`-th bounce (e.g. `SER=3 SER_FREQ=2`). |
 | `BLOODSHOT_OPTIX_ADAPTIVE_COMPACT` / `BLOODSHOT_OPTIX_COMPACT_TOL` | `0`, `1` / float | `0` / `0.06` | 2-pass compacting adaptive sparse wavefront (4-spp pilot → compact unconverged pixels → Pass-2 refinement). **Single-frame deterministic** (reverse-order byte-exact). |
-| `BLOODSHOT_OPTIX_RESTIR` | `0`, `1` | `0` | Wavefront ReSTIR-DI: M=8 stratified RIS + visibility-verified analytic 3D motion-vector temporal reservoir reuse across sequential frames. Sequential-order deterministic. |
+| `BLOODSHOT_OPTIX_GPU_VOLUMES` | `0`, `1` | `0` | Native GPU volumetric transport (`Vol3D`/`Medium3D` analytic OBB 8³-brick DDA with 3D `CUtexObject`, `Fog` fBm + sun inscatter, `Air3D` + GPU half-res bilateral god-rays, and classic `Plume3D` fire/soot). Preserves host fallback for refractive/non-box media, panes, cryo, and mists. **Single-frame deterministic** (reverse-order byte-exact; ~50–56 dB vs CPU reference). |
+| `BLOODSHOT_OPTIX_VOL_TEX` / `BLOODSHOT_OPTIX_VOL_REGS` | `0`, `1` / `0`..`255` | `1` / `192` | Toggle hardware 3D `CUtexObject` trilinear volume sampling (`1` default) and `gpu.volume` OptiX module register budget (`192` optimal on GB10). |
+| `BLOODSHOT_OPTIX_GPU_GRADE` | `0`, `1` | `0` | Runs post-OIDN Catmull-Rom HDR upscale, glow/Dual-Kawase bloom, aperture diffraction blades, AgX/OCIO develop, and sRGB + grain + triangular dither → BGRA8 on CUDA (direct zero-copy on GB10; falls back cleanly for stellar flares and print optics). **Single-frame deterministic**. |
+| `BLOODSHOT_OPTIX_RESTIR` / `BLOODSHOT_OPTIX_RESTIR_M` | `0`, `1` / `4`..`24` | `0` / `8` | Wavefront ReSTIR-DI v2: stratified RIS + decorrelated spatiotemporal reservoir reuse with exact Pairwise MIS, roughness/specular M-capping, automatic camera-cut and non-contiguous tick reset, and inline `2×M` disocclusion/cut RIS boost. Use `BLOODSHOT_OPTIX_RESTIR_CUTS` for explicit cut frame indices and `BLOODSHOT_OPTIX_WARMUP=0..4` in `--stills` for cut-aware deterministic in-memory history warm-up across contiguous chunks and resumes. |
 | `BLOODSHOT_OPTIX_TEMPORAL` / `BLOODSHOT_OPTIX_TAAU` | `0`, `1` | `0` | Analytic 3D motion-vector linear HDR temporal accumulation before OIDN (3×3 variance clipping + glossy alpha boost; `TAAU=1` adds Halton(2,3) camera jitter). Sequential-order deterministic. |
 | `BLOODSHOT_OPTIX_GUIDE` | `0`, `1` | `0` | Double-buffered 3D spatial-hash 8-octant directional path guide (50/50 exact 1-sample MIS with BSDF). Sequential-order deterministic. |
+| `BLOODSHOT_RENDERER_REV` / `BLOODSHOT_PACKAGE_SHA` | string | unset | Optional provenance stamps recorded in `--resume` metadata (`.resume.json` / `meta.json`) so resumed runs refuse to mix frames from different renderer revisions or asset packages. |
 
 ## Open Image Denoise on Linux
 

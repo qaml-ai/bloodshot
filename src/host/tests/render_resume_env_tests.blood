@@ -166,6 +166,23 @@ test "bloodshot.capture: --stills --resume rejects changed renderer env override
         assert_stills_env_rejected("$root/denoise", "", "BLOODSHOT_DENOISE=oidn", "BLOODSHOT_DENOISE")?
         assert_stills_env_rejected("$root/trace-scale", "", "BLOODSHOT_TRACE_SCALE=0.75", "BLOODSHOT_TRACE_SCALE")?
         assert_stills_env_rejected("$root/frame-interp", "", "BLOODSHOT_FRAME_INTERP=2", "BLOODSHOT_FRAME_INTERP")?
+        assert_stills_env_rejected("$root/optix-restir", "BLOODSHOT_OPTIX_RESTIR=1", "BLOODSHOT_OPTIX_RESTIR=0", "BLOODSHOT_OPTIX_RESTIR")?
+        assert_stills_env_rejected("$root/optix-warmup", "BLOODSHOT_OPTIX_WARMUP=2", "BLOODSHOT_OPTIX_WARMUP=0", "BLOODSHOT_OPTIX_WARMUP")?
+        assert_stills_env_rejected("$root/optix-vol", "", "BLOODSHOT_OPTIX_GPU_VOLUMES=1", "BLOODSHOT_OPTIX_GPU_VOLUMES")?
+        assert_stills_env_rejected("$root/optix-grade", "", "BLOODSHOT_OPTIX_GPU_GRADE=1", "BLOODSHOT_OPTIX_GPU_GRADE")?
+        assert_stills_env_rejected("$root/rev", "BLOODSHOT_RENDERER_REV=abc", "BLOODSHOT_RENDERER_REV=def", "BLOODSHOT_RENDERER_REV")?
+        assert_stills_env_rejected("$root/pkg", "BLOODSHOT_PACKAGE_SHA=111", "BLOODSHOT_PACKAGE_SHA=222", "BLOODSHOT_PACKAGE_SHA")?
+
+        // Cut-aware warmup window stops cleanly at frame 0 and never crosses a cut in scene.cuts.
+        let fps = Fps(60u32)
+        let cuts: Vec<u64> = [frame_to_ns(30u64, fps)]
+        assert stills_warmup_start(cuts.view_of(), fps, 0u64, 2u64) == 0u64
+        assert stills_warmup_start(cuts.view_of(), fps, 1u64, 2u64) == 0u64
+        assert stills_warmup_start(cuts.view_of(), fps, 15u64, 2u64) == 13u64
+        assert stills_warmup_start(cuts.view_of(), fps, 30u64, 2u64) == 30u64
+        assert stills_warmup_start(cuts.view_of(), fps, 31u64, 2u64) == 30u64
+        assert stills_warmup_start(cuts.view_of(), fps, 32u64, 2u64) == 30u64
+        assert stills_warmup_start(cuts.view_of(), fps, 45u64, 2u64) == 43u64
 
         // Matching override, empty-string == unset, and non-pixel operational vars all resume cleanly.
         let ok_dir = "$root/spp-change"

@@ -3,6 +3,7 @@
 // gets the analytic diffraction core. Centroid and flux use a fixed sum order.
 #include "negative.h"
 #include "trace/sampling.h"
+#include <stdatomic.h>
 
 static const V2 axis[]={{.956305f,.292372f},{.224951f,.974370f},{-.731354f,.681998f},{1,0}};
 static inline float inner(V2 a,V2 b) { return a.x*b.x+a.y*b.y; }
@@ -139,10 +140,31 @@ static void spread(Spread *s,void (*fn)(void *,unsigned)) {
   s->src=s->dst;
   s->dst=tmp;
 }
+typedef struct {
+  Raster p;
+  _Atomic int lit;
+} LitScan;
+static void scan_lit_row(void *ctx, unsigned y) {
+  LitScan *s = ctx;
+  if (atomic_load_explicit(&s->lit, memory_order_relaxed)) return;
+  const V4 *row = s->p.px + (size_t)y * s->p.w;
+  for (unsigned x = 0; x < s->p.w; ++x) {
+    V rgb_c = bs_finite_rgb(row[x].xyz);
+    if (peak(rgb_c) > 4.f) {
+      atomic_store_explicit(&s->lit, 1, memory_order_relaxed);
+      return;
+    }
+  }
+}
 bool bs_stop(Stop *stop,Raster p,const float *g,bool stellar) {
   if (!stop) return false;
   *stop=(Stop){0};
   if (!p.px || !p.w || !p.h || !g || p.w>(1u<<30) || p.h>(1u<<30)) return false;
+  if (!stellar) {
+    LitScan ls = {p, 0};
+    bs_rows(p.h, scan_lit_row, &ls);
+    if (!atomic_load_explicit(&ls.lit, memory_order_relaxed)) return true;
+  }
   unsigned w=p.w/2+(p.w&1),h=p.h/2+(p.h&1);
   if ((size_t)w>SIZE_MAX/sizeof(V4)/h) return false;
   size_t n=(size_t)w*h;

@@ -12,7 +12,7 @@ if [[ ! -f "$sdk/include/optix.h" || ! -x "$cuda/bin/nvcc" ]]; then
 fi
 mkdir -p "$out"
 work="$(mktemp -d "$out/build.XXXXXXXX")"
-trap 'rm -f "$work/trace.optixir" "$work/wf_trace.optixir" "$work/wf_kernels.ptx" "$work/filter.ptx" "$work/libbloodshot_optix.so"; rmdir "$work"' EXIT
+trap 'rm -f "$work/trace.optixir" "$work/wf_trace.optixir" "$work/wf_kernels.ptx" "$work/filter.ptx" "$work/grade.ptx" "$work/libbloodshot_optix.so"; rmdir "$work"' EXIT
 arch="${OPTIX_ARCH:-compute_89}"
 nvcc_flags=(-x cu -arch="$arch" -std=c++17 --use_fast_math)
 "$cuda/bin/nvcc" "${nvcc_flags[@]}" --optix-ir -I"$sdk/include" \
@@ -23,6 +23,8 @@ nvcc_flags=(-x cu -arch="$arch" -std=c++17 --use_fast_math)
   "$src/wavefront.cu.inc" -o "$work/wf_kernels.ptx"
 "$cuda/bin/nvcc" "${nvcc_flags[@]}" --ptx \
   "$src/filter.cu.inc" -o "$work/filter.ptx"
+"$cuda/bin/nvcc" "${nvcc_flags[@]}" --ptx \
+  "$src/grade.cu.inc" -o "$work/grade.ptx"
 "${BLOOD_CC:-clang}" -std=c23 -O3 -Wall -Wextra -Werror -fPIC -shared -DBLOODSHOT_OPTIX_MODULE \
   -isystem "$cuda/include" -isystem "$sdk/include" --embed-dir="$work" \
   "$src/backend.c" -L"$cuda/lib64/stubs" -lcuda -ldl -lm -pthread -Wl,-z,defs \

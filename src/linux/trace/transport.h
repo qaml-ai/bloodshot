@@ -176,10 +176,20 @@ void pt_pixel(Exposure *e,unsigned x,unsigned y);
 #ifdef __linux__
 const char *pt_optix(Exposure *e,bool force,bool *active);
 bool pt_optix_filter_plate(Exposure *e,V4 *tmp);
+bool pt_optix_shafts_plate(Exposure *e);
+bool pt_optix_upscale_plate(const V4 *src,unsigned sw,unsigned sh,V4 *dst,unsigned dw,unsigned dh,bool zero_w);
+bool pt_optix_grade_bgra(const V4 *src,unsigned w,unsigned h,const float *g,uint32_t seed,uint8_t *bgra);
 bool pt_oidn_enabled(void);
 const char *pt_oidn_denoise(Exposure *e,bool prefer_cuda);
 #else
 static inline bool pt_optix_filter_plate(Exposure *e,V4 *tmp) { (void)e; (void)tmp; return false; }
+static inline bool pt_optix_shafts_plate(Exposure *e) { (void)e; return false; }
+static inline bool pt_optix_upscale_plate(const V4 *s,unsigned sw,unsigned sh,V4 *d,unsigned dw,unsigned dh,bool zw) {
+  (void)s; (void)sw; (void)sh; (void)d; (void)dw; (void)dh; (void)zw; return false;
+}
+static inline bool pt_optix_grade_bgra(const V4 *s,unsigned w,unsigned h,const float *g,uint32_t sd,uint8_t *b) {
+  (void)s; (void)w; (void)h; (void)g; (void)sd; (void)b; return false;
+}
 static inline bool pt_oidn_enabled(void) { return false; }
 static inline const char *pt_oidn_denoise(Exposure *e,bool p) { (void)e; (void)p; return NULL; }
 #endif

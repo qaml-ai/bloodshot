@@ -470,13 +470,15 @@ const char *pt_mediums_attach(World *w, const Scene *s) {
   if (!n_vol) return NULL;
   PtNullVol *nulls = malloc((size_t)n_vol * sizeof *nulls);
   if (!nulls) return "Scene3D Medium3D instance index allocation failed";
-  bool analytic = n_vol <= 8u && !(s->control & Generic) && !w->pilot && !w->mists &&
-                  w->c[BS_CAM_AIR_SIGMA_S] <= 0.f && w->c[BS_CAM_AIR_SIGMA_A] <= 0.f;
-  for (uint32_t i = 0u; analytic && i < w->count; ++i) {
+  bool all_boxes = n_vol <= 8u && !(s->control & Generic) && !w->pilot && !w->mists;
+  bool analytic = all_boxes && w->c[BS_CAM_AIR_SIGMA_S] <= 0.f && w->c[BS_CAM_AIR_SIGMA_A] <= 0.f;
+  for (uint32_t i = 0u; all_boxes && i < w->count; ++i) {
     const Material *m = &w->objects[i].m;
-    if (m->finish.w == BS_DRAW_PANE || m->finish.w == BS_DRAW_OPTICAL_SHELL ||
-        (m->finish.w == BS_DRAW_INSTANCE && m->close_x.w != 0.f))
+    if (m->finish.w == BS_DRAW_PANE || m->finish.w == BS_DRAW_OPTICAL_SHELL) {
+      all_boxes = false; analytic = false;
+    } else if (m->finish.w == BS_DRAW_INSTANCE && m->close_x.w != 0.f) {
       analytic = false;
+    }
   }
   uint32_t k = 0u;
   for (uint32_t i = 0u; i < w->count && k < n_vol; ++i) {
@@ -485,8 +487,11 @@ const char *pt_mediums_attach(World *w, const Scene *s) {
         !o->ext || !o->ext->medium_id) continue;
     const Box b = exact_mesh_bounds(w->bank, o->mesh);
     nulls[k++] = (PtNullVol){b.min, b.max, i, o->ext->dielectric_priority & 0xffu};
-    if (analytic && !is_analytic_null_box(o, w->bank, b.min, b.max)) analytic = false;
+    if (all_boxes && !is_analytic_null_box(o, w->bank, b.min, b.max)) {
+      all_boxes = false; analytic = false;
+    }
   }
+  w->med_all_boxes = all_boxes;
   // Sort outermost (largest world-space box volume) first, tie-breaking by
   // ascending draw ordinal so equal-priority nested boxes match LIFO order.
   for (uint32_t a = 1u; a < k; ++a) {

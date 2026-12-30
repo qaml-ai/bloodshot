@@ -282,7 +282,8 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
           DirectSample ds = {};
           if constexpr (exp_mode) {
             ds = (q.wf_flags & WfFlagRestir)
-                   ? wf_direct_restir(f, b, wo, net, pixel, hid, gz, last, q)
+                   ? wf_direct_restir(f, b, wo, sh.rough, wf_lum(gt), net, pixel, hid, gz, last,
+                                      q.cur_res, q.prev_res, q.restir_m)
                    : direct_propose(f, b, wo, net, 0u, last);
           } else {
             ds = direct_propose(f, b, wo, net, 0u, last);
@@ -319,10 +320,10 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
               if constexpr (exp_mode) {
                 if ((q.wf_flags & WfFlagGuide) && q.guide_read && sh.rough > 0.35f && b.ps + b.pc < 0.55f) {
                   if (z < 0.5f) {
-                    guide_active = wf_guide_scatter(q, f.point, f.n, u8, u9, z * 2.f, wi, gpdf);
+                    guide_active = wf_guide_scatter(q.guide_read, q.guide_cell, f.point, f.n, u8, u9, z * 2.f, wi, gpdf);
                   } else {
                     wi = scatter(b, f.n, wo, u8, u9, (z - 0.5f) * 2.f);
-                    guide_active = wf_guide_pdf_eval(q, f.point, f.n, wi, gpdf);
+                    guide_active = wf_guide_pdf_eval(q.guide_read, q.guide_cell, f.point, f.n, wi, gpdf);
                   }
                 }
               }
@@ -474,7 +475,8 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
           float3 rad = weight * (ds.rad * (1.f - water));
           if (peak(rad) > 0.f) {
             if constexpr (exp_mode) {
-              if ((q.wf_flags & WfFlagGuide) && depth == 1u) wf_guide_deposit(q, ray_o, ray_d, ds.rad);
+              if ((q.wf_flags & WfFlagGuide) && depth == 1u)
+                wf_guide_deposit(q.guide_write, q.guide_cell, ray_o, ray_d, ds.rad);
             }
             want_sh = true;
             sh_p = f.p; sh_wi = ds.wi; sh_end = ds.end; sh_rad = rad; sh_grp = ds.group;

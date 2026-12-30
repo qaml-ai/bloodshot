@@ -5,6 +5,7 @@
 #include "plate_bgra.h"
 #include "trace/print.h"
 #include "trace/sampling.h"
+#include "trace/transport.h"
 #include "rows.h"
 
 typedef struct {
@@ -487,6 +488,10 @@ static const char *develop_plate(Negative *film,const float *g,bool has_print,ui
     if (printed.px) p=printed;
     g=prefix;
   }
+  if (bgra && !film->stellar && pt_optix_grade_bgra(p.px, p.w, p.h, g, seed, bgra)) {
+    free(printed.px);
+    return NULL;
+  }
   Print f={.src=p,.dst=film->sample,.g=g,.bgra=bgra,.falloff=1.f/sqrtf(1.f-fminf(BS_CINEMA_VIGNETTE_MAX,fmaxf(0.f,g[BS_CINEMA_VIGNETTE])))-1.f,
            .contrast=g[BS_CINEMA_CONTRAST]>0 ?
                fminf(BS_CINEMA_CONTRAST_MAX,fmaxf(BS_CINEMA_CONTRAST_MIN,g[BS_CINEMA_CONTRAST])) : 1.f,.seed=seed};
@@ -568,11 +573,13 @@ const char *bs_expose(Negative *film,unsigned w,unsigned h,unsigned flags,float 
     const char *err = pt_render(&film->scene, sw, sh, NULL, (float *)film->scaled.px);
     if (err) return err;
     V4 *up_dst = direct_first ? dst : src;
-    plate_upscale_hdr(film->scaled.px, sw, sh, film->up_tmp.px, up_dst, w, h);
     bool tagged = film->scene.stellar;
+    bool gpu_up = pt_optix_upscale_plate(film->scaled.px, sw, sh, up_dst, w, h, direct_first && !tagged);
+    if (!gpu_up)
+      plate_upscale_hdr(film->scaled.px, sw, sh, film->up_tmp.px, up_dst, w, h);
     if (direct_first) {
       film->stellar = tagged;
-      if (!tagged) { ClearWJob cj = {dst, w}; bs_rows(h, clear_w_row, &cj); }
+      if (!tagged && !gpu_up) { ClearWJob cj = {dst, w}; bs_rows(h, clear_w_row, &cj); }
       return NULL;
     }
     if (flags & 1u) film->stellar = false;

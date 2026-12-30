@@ -243,7 +243,7 @@ pub fn FilmParams.apply_cli_overrides(mut p: FilmParams) needs { std.sys.Env, st
             }
         }
     }
-    if p.opts.resume {
+    if p.opts.resume || p.opts.stills.is_some() {
         p.resume_env = collect_resume_env_json()
     }
     apply_params_json_flag(mut p)?
