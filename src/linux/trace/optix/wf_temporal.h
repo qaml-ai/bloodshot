@@ -28,6 +28,23 @@ static uint32_t wf_restir_m(void) {
   }
   return 8u;
 }
+static uint32_t wf_ris_m(void) {
+  const char *s = getenv("BLOODSHOT_OPTIX_RIS");
+  if (s && *s) {
+    long v = strtol(s, NULL, 10);
+    if (v >= 2 && v <= 16) return (uint32_t)v;
+  }
+  return 0u;
+}
+static uint32_t wf_pilot_spp(uint32_t spp) {
+  const char *s = getenv("BLOODSHOT_OPTIX_PILOT_SPP");
+  uint32_t def = spp >= 16u ? 8u : 4u;
+  if (s && *s) {
+    long v = strtol(s, NULL, 10);
+    if (v >= 4 && v < (long)spp) return (uint32_t)v;
+  }
+  return def < spp ? def : 4u;
+}
 static bool wf_guide_enabled(void) { return wf_env_eq1("BLOODSHOT_OPTIX_GUIDE"); }
 static bool wf_taau_enabled(void) { return wf_env_eq1("BLOODSHOT_OPTIX_TAAU"); }
 static bool wf_adaptive_compact_enabled(void) { return wf_env_eq1("BLOODSHOT_OPTIX_ADAPTIVE_COMPACT"); }

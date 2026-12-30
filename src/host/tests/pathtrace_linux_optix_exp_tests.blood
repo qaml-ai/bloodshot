@@ -43,8 +43,8 @@ priv fn experiment_spawn(role: str, extra: [(str, str)]) -> str
             "BLOODSHOT_OPTIX_ROLE", "BLOODSHOT_LINUX_AOV_ROLE", "BLOODSHOT_LINUX_WF_ROLE",
             "BLOODSHOT_OPTIX_WAVEFRONT", "BLOODSHOT_OPTIX_WF_TILE", "BLOODSHOT_OPTIX_WF_STREAMS",
             "BLOODSHOT_OPTIX_WF_SORT", "BLOODSHOT_OPTIX_WF_WARP_ALLOC", "BLOODSHOT_OPTIX_HW_TEX",
-            "BLOODSHOT_OPTIX_ADAPTIVE_COMPACT", "BLOODSHOT_OPTIX_COMPACT_TOL",
-            "BLOODSHOT_OPTIX_RESTIR", "BLOODSHOT_OPTIX_TEMPORAL", "BLOODSHOT_OPTIX_TAAU",
+            "BLOODSHOT_OPTIX_ADAPTIVE_COMPACT", "BLOODSHOT_OPTIX_COMPACT_TOL", "BLOODSHOT_OPTIX_PILOT_SPP",
+            "BLOODSHOT_OPTIX_RESTIR", "BLOODSHOT_OPTIX_RIS", "BLOODSHOT_OPTIX_TEMPORAL", "BLOODSHOT_OPTIX_TAAU",
             "BLOODSHOT_OPTIX_GUIDE", "BLOODSHOT_OPTIX_SER", "BLOODSHOT_OPTIX_SER_FREQ",
             "BLOODSHOT_OPTIX_GPU_GRADE", "BLOODSHOT_OPTIX_GPU_OIDN", "BLOODSHOT_OPTIX_DOME_DEV",
             "BLOODSHOT_TRACE_SCALE", "BLOODSHOT_PURE3D_DIRECT",
@@ -149,6 +149,27 @@ priv fn experiment_child(role: str) needs { Host, ui.WindowHost, std.sys.Fs } fa
         let p2 = trace_size(gg2, sg2, 64u32, 64u32)?
         assert linux_light_tree_bits_eq(p1.view_of(), p2.view_of())
         oidn_write_f32s("$dir/$role.bin", p1.view_of())?
+        return
+    }
+    if role == "lt_off_wf" || role == "lt_on_wf" || role == "lt_on_mega" || role == "lt_ris_wf" || role == "lt_ref" {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let ball = g.add(Mesh3D.sphere(0.55, 2))
+        let spp = if role == "lt_ref" { 256u32 } else { 16u32 }
+        let s1 = linux_light_tree_room64(panel, ball, spp, 71u64)
+        let p1 = trace_size(g, s1, 32u32, 32u32)?
+        if role == "lt_on_wf" || role == "lt_ris_wf" {
+            let s2 = linux_light_tree_room64(panel, ball, spp, 71u64)
+            let p2 = trace_size(g, s2, 32u32, 32u32)?
+            assert linux_light_tree_bits_eq(p1.view_of(), p2.view_of())
+        }
+        oidn_write_f32s("$dir/$role.bin", p1.view_of())?
+        return
+    }
+    if role == "oidn_compact" {
+        let (g1, s1) = wavefront_rigid_scene(24u32, 2u32, 0.0)
+        let p1 = trace_size(g1, s1, 64u32, 64u32)?
+        oidn_write_f32s("$dir/oidn_compact.bin", p1.view_of())?
         return
     }
     fail err(ErrorKind.Host, "unknown OptiX experiment role $role")
@@ -281,10 +302,56 @@ test "bloodshot.gpu: Linux OptiX experimental wavefront modes, hwtex, temporal a
                 ("BLOODSHOT_DENOISE", "oidn"), ("BLOODSHOT_DENOISE_QUALITY", "fast"),
                 ("BLOODSHOT_OPTIX_GPU_OIDN", "1"),
             ])?
+            let _ = experiment_spawn("oidn_compact", [
+                ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+                ("BLOODSHOT_DENOISE", "oidn"), ("BLOODSHOT_DENOISE_QUALITY", "fast"),
+                ("BLOODSHOT_OPTIX_ADAPTIVE_COMPACT", "1"), ("BLOODSHOT_OPTIX_COMPACT_TOL", "0.06"),
+                ("BLOODSHOT_OPTIX_PILOT_SPP", "8"),
+            ])?
             let ocpu = oidn_read_f32s("$dir/oidn_cpu_pack.bin")?
             let ogpu = oidn_read_f32s("$dir/oidn_gpu_pack.bin")?
             let soidn = oidn_stats(ogpu.view_of(), ocpu.view_of(), 64u32, 64u32)
             assert soidn.all_finite && soidn.non_neg && soidn.rmse < 0.005
+            let ocmp = oidn_read_f32s("$dir/oidn_compact.bin")?
+            let soc = oidn_stats(ocmp.view_of(), rigid_base.view_of(), 64u32, 64u32)
+            assert soc.all_finite && soc.non_neg && soc.rmse < 0.06
         }
+
+        // Native GPU OptiX SAOH light tree (megakernel + wavefront) & non-temporal RIS on 64-lamp room:
+        // must stay on device shading (not CPU fallback), reduce RMSE vs uniform CDF, and replay deterministically.
+        let _ = experiment_spawn("lt_ref", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_LIGHT_TREE", "1"),
+        ])?
+        let _ = experiment_spawn("lt_off_wf", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_LIGHT_TREE", "0"),
+        ])?
+        let lt_wf_log = experiment_spawn("lt_on_wf", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_LIGHT_TREE", "auto"),
+        ])?
+        let lt_mg_log = experiment_spawn("lt_on_mega", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "0"), ("BLOODSHOT_LIGHT_TREE", "auto"),
+        ])?
+        let _ = experiment_spawn("lt_ris_wf", [
+            ("BLOODSHOT_OPTIX_WAVEFRONT", "1"), ("BLOODSHOT_OPTIX_WF_TILE", "32"),
+            ("BLOODSHOT_LIGHT_TREE", "auto"), ("BLOODSHOT_OPTIX_RIS", "4"),
+        ])?
+        assert lt_wf_log.contains("device shading") && lt_wf_log.contains("wavefront")
+        assert lt_mg_log.contains("device shading")
+        let lt_ref = oidn_read_f32s("$dir/lt_ref.bin")?
+        let lt_off = oidn_read_f32s("$dir/lt_off_wf.bin")?
+        let lt_on = oidn_read_f32s("$dir/lt_on_wf.bin")?
+        let lt_mg = oidn_read_f32s("$dir/lt_on_mega.bin")?
+        let lt_ris = oidn_read_f32s("$dir/lt_ris_wf.bin")?
+        let s_off = oidn_stats(lt_off.view_of(), lt_ref.view_of(), 32u32, 32u32)
+        let s_on = oidn_stats(lt_on.view_of(), lt_ref.view_of(), 32u32, 32u32)
+        let s_mg = oidn_stats(lt_mg.view_of(), lt_ref.view_of(), 32u32, 32u32)
+        let s_ris = oidn_stats(lt_ris.view_of(), lt_ref.view_of(), 32u32, 32u32)
+        assert s_on.all_finite && s_on.non_neg && s_mg.all_finite && s_ris.all_finite
+        assert s_on.rmse < s_off.rmse * 0.75
+        assert s_mg.rmse < s_off.rmse * 0.75
+        assert s_ris.rmse < s_off.rmse * 0.75
     }
 }

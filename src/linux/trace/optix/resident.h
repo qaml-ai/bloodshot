@@ -27,7 +27,7 @@ typedef struct {
   CUtexObject *hw_tex;
   uint32_t hw_tex_count;
   uint64_t hw_tex_key;
-  Allocation sky_buf,cdf_buf,row_cdf_buf,row_cos_buf,sky_pdf_buf;
+  Allocation sky_buf,cdf_buf,row_cdf_buf,row_cos_buf,sky_pdf_buf,light_tree_buf;
   // Named per-frame buffers so toggling optional passes never shifts slots.
   Allocation draws_buf,motion_buf,backdrop_buf,rays_buf,hits_buf,params_buf;
   Allocation out_buf,glossy_buf,guide_buf,media_buf,matte_buf,groups_buf,filter_tmp_buf;
@@ -104,6 +104,7 @@ static void release_scene(Resident *s) {
   drop_alloc(&s->row_cdf_buf);
   drop_alloc(&s->row_cos_buf);
   drop_alloc(&s->sky_pdf_buf);
+  drop_alloc(&s->light_tree_buf);
   drop_alloc(&s->draws_buf);
   drop_alloc(&s->motion_buf);
   drop_alloc(&s->backdrop_buf);

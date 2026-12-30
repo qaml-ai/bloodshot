@@ -550,6 +550,7 @@ static bool launch(Request *r,const RtFrame *f,bool *did_filter,bool *did_wf) {
   }
   CUstream upload_stream=f->shade ? 0 : gpu.trace;
   if (h->count) NAMED(draws,draws_buf,h->draws,h->count*sizeof(RtDraw),upload_stream);
+  if (h->light_tree_bytes) NAMED(light_tree,light_tree_buf,h->light_tree,h->light_tree_bytes,upload_stream);
   if (!bind_textures(r,f,&d,upload_stream)) return false;
   if (f->shade) {
     NAMED(rays,rays_buf,NULL,RtBatchSize*sizeof(RtRay),0);

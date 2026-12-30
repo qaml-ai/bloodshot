@@ -128,6 +128,25 @@ static __device__ float3 wf_unpack_nrm(uint32_t p) {
   return unit(make_float3(ox, oy, oz));
 }
 
+static __device__ WfGuide wf_pack_guide(float3 n, float rough, float3 tint, float z, unsigned id) {
+  __half2 a = __floats2half2_rn(n.x, n.y), b = __floats2half2_rn(n.z, rough);
+  __half2 c = __floats2half2_rn(tint.x, tint.y), d = __floats2half2_rn(tint.z, 0.f);
+  WfGuide g;
+  g.nr0 = *reinterpret_cast<const uint32_t *>(&a); g.nr1 = *reinterpret_cast<const uint32_t *>(&b);
+  g.tt0 = *reinterpret_cast<const uint32_t *>(&c); g.tt1 = *reinterpret_cast<const uint32_t *>(&d);
+  g.z = z; g.id = id;
+  return g;
+}
+static __device__ RtGuide wf_unpack_guide(const WfGuide &g, float sec) {
+  float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&g.nr0));
+  float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&g.nr1));
+  float2 c = __half22float2(*reinterpret_cast<const __half2 *>(&g.tt0));
+  float2 d = __half22float2(*reinterpret_cast<const __half2 *>(&g.tt1));
+  RtGuide r = {};
+  r.normal = {a.x, a.y, b.x, 0.f}; r.tint = {c.x, c.y, d.x, 0.f};
+  r.z = g.z; r.rough = b.y; r.second = sec; r.id = g.id;
+  return r;
+}
 static __device__ void wf_store_guide16(WfGuide16 *dst, unsigned slot, float3 n, float3 tint, float z, unsigned id) {
   uint32_t pn = dot(n, n) < 1e-8f ? 0x80008000u : wf_pack_nrm(n);
   __half2 a = __floats2half2_rn(tint.x, tint.y), b = __floats2half2_rn(tint.z, fminf(z, 65000.f));
@@ -190,16 +209,24 @@ static __device__ __noinline__ DirectSample wf_direct_eval_u(const Surface &s, c
     emission = dome(a, v, wi, pdf);
   } else {
     if (!frame.lights) return out;
-    unsigned left = 0u, right = frame.lights - 1u;
     float u = (pick - frame.sky_pick) / (1.f - frame.sky_pick);
-    while (left < right) {
-      unsigned mid = (left + right) / 2u;
-      if (frame.draws[frame.draws[mid].light].cdf > u) right = mid; else left = mid + 1u;
+    unsigned obj_id = 0u;
+    float pick_pmf = 0.f;
+    if (frame.light_tree) {
+      if (!lt_sample_light(frame.light_tree, s.p, s.n, u, obj_id, pick_pmf)) return out;
+    } else {
+      unsigned left = 0u, right = frame.lights - 1u;
+      while (left < right) {
+        unsigned mid = (left + right) / 2u;
+        if (frame.draws[frame.draws[mid].light].cdf > u) right = mid; else left = mid + 1u;
+      }
+      obj_id = frame.draws[left].light;
+      pick_pmf = (1.f - frame.sky_pick) * frame.draws[obj_id].pmf;
     }
-    const RtDraw &o = frame.draws[frame.draws[left].light];
+    const RtDraw &o = frame.draws[obj_id];
     out.group = o.group;
     emission = xyz(o.emit);
-    pdf = (1.f - frame.sky_pick) * o.pmf;
+    pdf = pick_pmf;
     if (o.kind == BS_DRAW_DIRECTIONAL) {
       float k = o.cone.x;
       wi = -xyz(o.z);
@@ -224,7 +251,7 @@ static __device__ __noinline__ DirectSample wf_direct_eval_u(const Surface &s, c
       wi = d / end;
       if (o.one_sided && dot(wi, xyz(o.z)) >= 0.f) return out;
       emission = panel_emission(o, at, -wi);
-      pdf = density * panel_area_pdf(o, wi, end);
+      pdf = density * panel_area_pdf_pick(o, pick_pmf, wi, end);
       delta = !o.mask;
       specular = o.specular;
     }
@@ -243,6 +270,32 @@ static __device__ __noinline__ DirectSample wf_direct_eval_u(const Surface &s, c
 
 static __device__ float wf_u01(unsigned h) { return ((hash32(h) >> 9u) + 0.5f) * 0x1p-23f; }
 static __device__ float wf_lum(float3 c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+
+// Pure non-temporal single-frame M-candidate RIS: zero temporal state, deterministic, unbiased.
+static __device__ __noinline__ DirectSample wf_direct_ris(const Surface &f, const Bsdf &b, float3 wo,
+                                                          Net net, unsigned key, bool last, unsigned ris_m) {
+  unsigned M = ris_m >= 2u ? ris_m : 4u;
+  unsigned rseed = hash32(net.seed ^ (net.sample * 0x9e3779b9u) ^ (key * 0x85ebca6bu) ^ 0x27d4eb2du);
+  DirectSample best = {};
+  float best_phat = 0.f, wsum = 0.f, inv_m = 1.f / (float)M;
+  for (unsigned m = 0u; m < M; ++m) {
+    float ua = wf_u01(rseed + m * 4u + 1u);
+    float uv = wf_u01(rseed + m * 4u + 2u);
+    float up = ((float)m + wf_u01(rseed + m * 4u + 3u)) * inv_m;
+    DirectSample cand = wf_direct_eval_u(f, b, wo, ua, uv, up, last);
+    float phat = cand.ok ? wf_lum(cand.rad) : 0.f;
+    if (phat > 0.f) {
+      wsum += phat;
+      if (!best.ok || wf_u01(rseed + m * 4u + 4u) * wsum < phat) { best = cand; best_phat = phat; }
+    }
+  }
+  if (!best.ok || !(best_phat > 0.f)) { best.ok = false; return best; }
+  float w = wsum / ((float)M * best_phat);
+  if (!(w > 0.f) || !isfinite(w)) { best.ok = false; return best; }
+  best.rad = best.rad * w;
+  best.diff = best.diff * w;
+  return best;
+}
 
 static __device__ bool wf_restir_valid_nb(WfReservoir pr, unsigned hid, float pz,
                                           float3 pn, float rough, float alb_l,

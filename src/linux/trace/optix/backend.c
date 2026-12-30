@@ -11,6 +11,7 @@
 #include "../medium.h"
 #include "../maps.h"
 #include "../fire/domain.h"
+#include "../../../gpu/light_tree.h"
 #include "texture.h"
 #include "geometry.h"
 #include "queue.h"
@@ -79,7 +80,7 @@ static bool shared_transport(const Exposure *e,bool *out_gpu_vol) {
   bool has_med=w->mediums!=NULL && (w->med_analytic || w->med_all_boxes) && w->null_vol_count>0u && w->null_vol_count<=8u;
   bool has_fire=w->fire!=NULL && !w->fire->ash && !w->fire->fuel && !w->exclusion_count && !w->cryo;
   if (w->spheres || w->holdout || w->reveal || w->bank->grooms ||
-      w->light_tree || w->cryo || w->mists || w->exclusion_count) return true;
+      w->cryo || w->mists || w->exclusion_count) return true;
   if (!gv) {
     if (w->panes || w->mediums || w->med_tlas_nulls || w->fire || w->nested_prio || has_air) return true;
   } else {
@@ -126,7 +127,10 @@ static bool shared_transport(const Exposure *e,bool *out_gpu_vol) {
         m->cone.w==6 || m->film.x || m->fuzz.w || m->surface.y || !white(m->spec_tint.xyz) ||
         (m->finish.x && !white(m->coat.xyz))) return true;
   }
-  if (gv && (has_fog || has_air || has_med || has_fire) && out_gpu_vol) *out_gpu_vol=true;
+  if (gv && (has_fog || has_air || has_med || has_fire)) {
+    if (w->light_tree) return true;
+    if (out_gpu_vol) *out_gpu_vol=true;
+  }
   return false;
 }
 static BsCamVec4 vector(V v) { return (BsCamVec4){v.x,v.y,v.z,0}; }
@@ -222,6 +226,14 @@ const char *pt_optix(Exposure *e,bool force,bool *active) {
     f.launch.sky_width=w->dome->width;
     f.launch.sky_height=w->dome->height;
     f.launch.sky_pick=w->env_p;
+  }
+  if (w->light_tree) {
+    const BsLightTreeHeader *lth=(const BsLightTreeHeader *)w->light_tree;
+    size_t ltb=bs_light_tree_buffer_size(lth->finite_count,lth->light_count,lth->distant_count,NULL,NULL);
+    if (ltb>0 && ltb<=UINT32_MAX) {
+      f.launch.light_tree=(const uint32_t *)w->light_tree;
+      f.launch.light_tree_bytes=(uint32_t)ltb;
+    }
   }
   static _Thread_local char message[1024];
   RtGeometry geometry={0};

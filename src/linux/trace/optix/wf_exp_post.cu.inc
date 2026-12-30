@@ -74,7 +74,8 @@ extern "C" __global__ void wf_resolve_compact(WfQueues q, unsigned tx, unsigned 
         float3 share = xyz(q.share[slot]);
         dval = component_min(total, component_floor(diff + ind * share, 0.f));
       }
-      RtGuide sg = wf_unpack_guide(q.path_guide[slot], q.path_second[slot]);
+      RtGuide sg = q.path_guide16 ? wf_load_guide16(q.path_guide16, slot)
+                                  : wf_unpack_guide(q.path_guide[slot], q.path_second ? q.path_second[slot] : 0.f);
       if (frame.media && q.sky) p.sky_acc = vec(xyz(p.sky_acc) + xyz(q.sky[slot]));
       if (frame.matte && sg.id < frame.count) {
         unsigned mg = frame.draws[sg.id].matte;

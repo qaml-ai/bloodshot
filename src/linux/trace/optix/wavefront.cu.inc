@@ -30,33 +30,6 @@ static __device__ float3 unit(float3 v) { return v * rsqrtf(fmaxf(1.e-32f, dot(v
 static __device__ float peak(float3 a) { return fmaxf(a.x, fmaxf(a.y, a.z)); }
 static __device__ float saturate(float x) { return fminf(1.f, fmaxf(0.f, x)); }
 
-static __device__ WfGuide wf_pack_guide(float3 n, float rough, float3 tint, float z, unsigned id) {
-  __half2 a = __floats2half2_rn(n.x, n.y), b = __floats2half2_rn(n.z, rough);
-  __half2 c = __floats2half2_rn(tint.x, tint.y), d = __floats2half2_rn(tint.z, 0.f);
-  WfGuide g;
-  g.nr0 = *reinterpret_cast<const uint32_t *>(&a);
-  g.nr1 = *reinterpret_cast<const uint32_t *>(&b);
-  g.tt0 = *reinterpret_cast<const uint32_t *>(&c);
-  g.tt1 = *reinterpret_cast<const uint32_t *>(&d);
-  g.z = z;
-  g.id = id;
-  return g;
-}
-static __device__ RtGuide wf_unpack_guide(const WfGuide &g, float sec) {
-  float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&g.nr0));
-  float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&g.nr1));
-  float2 c = __half22float2(*reinterpret_cast<const __half2 *>(&g.tt0));
-  float2 d = __half22float2(*reinterpret_cast<const __half2 *>(&g.tt1));
-  RtGuide r = {};
-  r.normal = {a.x, a.y, b.x, 0.f};
-  r.tint = {c.x, c.y, d.x, 0.f};
-  r.z = g.z;
-  r.rough = b.y;
-  r.second = sec;
-  r.id = g.id;
-  return r;
-}
-
 #include "sampling.cu.inc"
 #include "bsdf.cu.inc"
 #include "motion.h"
@@ -213,6 +186,7 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
   unsigned sh_grp = 0u, sh_cov = 0u;
   float3 nx_p = rgb(0.f), nx_d = rgb(0.f), nx_w = rgb(0.f);
   float nx_pdf = 0.f, nx_spread = 0.f, nx_width = 0.f;
+  uint32_t nx_ltn = 0u;
 
   if (valid) {
     unsigned hid = q.hit_id[slot];
@@ -284,7 +258,9 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
             ds = (q.wf_flags & WfFlagRestir)
                    ? wf_direct_restir(f, b, wo, sh.rough, wf_lum(gt), net, pixel, hid, gz, last,
                                       q.cur_res, q.prev_res, q.restir_m)
-                   : direct_propose(f, b, wo, net, 0u, last);
+                   : (q.wf_flags & WfFlagRis)
+                       ? wf_direct_ris(f, b, wo, net, 0u, last, q.restir_m)
+                       : direct_propose(f, b, wo, net, 0u, last);
           } else {
             ds = direct_propose(f, b, wo, net, 0u, last);
           }
@@ -344,6 +320,7 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
                     want_nx = true;
                     nx_p = f.p; nx_d = wi; nx_w = weight;
                     nx_pdf = npdf; nx_spread = spread; nx_width = width;
+                    if (q.b_lt_n[0]) nx_ltn = wf_pack_nrm(f.n);
                   }
                 }
               }
@@ -381,6 +358,7 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
       q.b_w[1][npos] = vec(nx_w, nx_spread);
       q.b_slot[1][npos] = slot;
       if constexpr (!rigid) { q.b_width[1][npos] = nx_width; if (q.b_cov[1]) q.b_cov[1][npos] = sh_cov; }
+      if (q.b_lt_n[1]) q.b_lt_n[1][npos] = nx_ltn;
     }
   }
 }
@@ -402,6 +380,7 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
   float sh_end = 0.f, sh_time = 0.f;
   float3 nx_p = rgb(0.f), nx_d = rgb(0.f), nx_w = rgb(0.f);
   float nx_pdf = 0.f, nx_spread = 0.f, nx_width = 0.f;
+  uint32_t nx_ltn = 0u;
 
   if (valid) {
     unsigned tile_count = tw * th;
@@ -434,7 +413,8 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
       if (depth == 1u && q.path_second) q.path_second[slot] = hit.t;
       const RtDraw &o = frame.draws[hid];
       if (o.kind || (depth < limit && (rigid || !o.maps.emission) && peak(xyz(o.emit)) > 0.f)) {
-        float ratio = pdf && o.kind ? mis(pdf, panel_pdf(o, ray_d, hit.t, ray_o)) : 1.f;
+        float3 ltn = q.b_lt_n[cur_buf] ? wf_unpack_nrm(q.b_lt_n[cur_buf][idx]) : rgb(0.f);
+        float ratio = pdf && o.kind ? mis(pdf, panel_pdf(o, ray_d, hit.t, ray_o, ltn, hid)) : 1.f;
         if (!o.one_sided || dot(xyz(o.z), ray_d) < 0.f) {
           float3 emitted = weight * panel_emission(o, ray_o + ray_d * hit.t, -ray_d) * ratio;
           BsCamVec4 ind = q.indirect[slot];
@@ -522,6 +502,7 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
                     want_nx = true;
                     nx_p = f.p; nx_d = wi; nx_w = weight;
                     nx_pdf = npdf; nx_spread = spread; nx_width = width;
+                    if (q.b_lt_n[0]) nx_ltn = wf_pack_nrm(f.n);
                   }
                 }
               }
@@ -551,6 +532,7 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
       q.b_w[nbuf][npos] = vec(nx_w, nx_spread);
       q.b_slot[nbuf][npos] = slot;
       if constexpr (!rigid) { q.b_width[nbuf][npos] = nx_width; if (q.b_cov[nbuf]) q.b_cov[nbuf][npos] = sh_cov; }
+      if (q.b_lt_n[nbuf]) q.b_lt_n[nbuf][npos] = nx_ltn;
     }
   }
 }

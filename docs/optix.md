@@ -60,18 +60,18 @@ change to the film.
   stochastic coverage, normal maps, metallic/roughness, anisotropic GGX,
   clearcoat, emission, wetness and glass with absorption, dispersion and
   rough or thin transmission. Lighting includes studio panels, spot
-  projectors, point and directional sources, finite radii, IES, sky and
-  filtered HDR environments. Camera motion, roll and polygonal apertures
-  share the CPU sampling tables.
+  projectors, point and directional sources, finite radii, SAOH light trees
+  (`BLOODSHOT_LIGHT_TREE=auto|1`), IES, sky and filtered HDR environments.
+  Camera motion, roll and polygonal apertures share the CPU sampling tables.
 * **Host shading** runs the Linux reference integrator with OptiX as its
   intersection engine. Each worker batches suspended pixel paths, submits
   rays and resumes each path with its own hit. Look for `batched ... rays`
   in the log. This covers hair and grooms, analytic moving ellipsoids,
   material masks, SSS, weave, weathering, panes, nested dielectrics, volume
   boundaries, fog and air, classic thermal plumes, optical exclusion boxes,
-  cryo jets and shells, tilt/shift and barrel clipping, light trees, reuse
-  and pass reveal. This mode can be slower than CPU on small scenes or with
-  many short paths. See [the dispatch conditions](../src/linux/trace/optix/backend.c).
+  cryo jets and shells, tilt/shift and barrel clipping, reuse and pass reveal.
+  This mode can be slower than CPU on small scenes or with many short paths.
+  See [the dispatch conditions](../src/linux/trace/optix/backend.c).
 * Both routes support guide, diffuse/specular, matte, sky, transmittance,
   volume and eight light-group EXRs via `BLOODSHOT_AOV_DIR` and
   `BLOODSHOT_AOV`. Full-frame spatial à-trous filtering runs in CUDA on the
@@ -138,12 +138,13 @@ megakernel techniques while leaving defaults unchanged:
 
 | Env var | Values | Default | Determinism / Notes |
 | --- | --- | --- | --- |
-| `BLOODSHOT_OPTIX_WF_STREAMS` | `1`..`4` | `1` | Runs 2–4 wavefront tile arenas concurrently across CUDA streams (`2` auto-caps rigid tile edge to `64` for L2 fit). **Byte-identical** with `1`. |
+| `BLOODSHOT_OPTIX_WF_STREAMS` | `auto`, `1`..`4` | `auto` | Runs 2–4 wavefront tile arenas concurrently across CUDA streams. `auto` selects `2` on rigid scenes (capping tile edge to `64` for L2 fit) and `4` on general/textured scenes. **Byte-identical** across stream counts. |
+| `BLOODSHOT_OPTIX_RIS` | `0`, `2`..`16` | `0` | Non-temporal single-frame Resampled Importance Sampling (RIS) for direct light at primary hits in wavefront mode (evaluates `M` candidate light samples against the shading point's exact BSDF before tracing 1 shadow ray). Zero cross-frame state, **single-frame deterministic**, unbiased. |
 | `BLOODSHOT_OPTIX_WF_SORT` | `0`..`4` | `0` | Wavefront ray/hit bucketing (`1` hits all depths, `2` rays, `3` both, `4` hits at heavy indirect depths 1–2 only). **Byte-identical** with `0`. |
 | `BLOODSHOT_OPTIX_WF_WARP_ALLOC` | `0`, `1` | `0` | Barrier-free warp-ballot queue compaction (`__ballot_sync`) instead of block-shared compaction. **Byte-identical** with `0`. |
 | `BLOODSHOT_OPTIX_HW_TEX` | `0`, `1` | `0` | Hardware `CUtexObject` 16× anisotropic `tex2DGrad` filtering for power-of-two wrapped textures (software fallback otherwise). Single-frame deterministic; ~0.9998 SSIM vs software EWA. |
 | `BLOODSHOT_OPTIX_SER` / `BLOODSHOT_OPTIX_SER_FREQ` | `0`..`3` / `1`..`8` | `2` / `1` | Megakernel (`WAVEFRONT=0`) SER policy: `3` adds material-class coherence hints and reorders every `FREQ`-th bounce (e.g. `SER=3 SER_FREQ=2`). |
-| `BLOODSHOT_OPTIX_ADAPTIVE_COMPACT` / `BLOODSHOT_OPTIX_COMPACT_TOL` | `0`, `1` / float | `0` / `0.06` | 2-pass compacting adaptive sparse wavefront (4-spp pilot → compact unconverged pixels → Pass-2 refinement). **Single-frame deterministic** (reverse-order byte-exact). |
+| `BLOODSHOT_OPTIX_ADAPTIVE_COMPACT` / `BLOODSHOT_OPTIX_COMPACT_TOL` / `BLOODSHOT_OPTIX_PILOT_SPP` | `0`, `1` / float / `4`..`32` | `0` / `0.06` / `4` | 2-pass compacting adaptive sparse wavefront (pilot pass → compact unconverged pixels → Pass-2 refinement). **Single-frame deterministic** (reverse-order byte-exact). |
 | `BLOODSHOT_OPTIX_GPU_VOLUMES` | `0`, `1` | `0` | Native GPU volumetric transport (`Vol3D`/`Medium3D` analytic OBB 8³-brick DDA with 3D `CUtexObject`, `Fog` fBm + sun inscatter, `Air3D` + GPU half-res bilateral god-rays, and classic `Plume3D` fire/soot). Preserves host fallback for refractive/non-box media, panes, cryo, and mists. **Single-frame deterministic** (reverse-order byte-exact; ~50–56 dB vs CPU reference). |
 | `BLOODSHOT_OPTIX_VOL_TEX` / `BLOODSHOT_OPTIX_VOL_REGS` | `0`, `1` / `0`..`255` | `1` / `192` | Toggle hardware 3D `CUtexObject` trilinear volume sampling (`1` default) and `gpu.volume` OptiX module register budget (`192` optimal on GB10). |
 | `BLOODSHOT_OPTIX_GPU_GRADE` | `0`, `1` | `0` | Runs post-OIDN Catmull-Rom HDR upscale, glow/Dual-Kawase bloom, aperture diffraction blades, AgX/OCIO develop, and sRGB + grain + triangular dither → BGRA8 on CUDA (direct zero-copy on GB10; falls back cleanly for stellar flares and print optics). **Single-frame deterministic**. |

@@ -210,6 +210,7 @@ static __device__ Sample path(Ray ray,float3 forward,unsigned pixel,Net net,BsCa
   unsigned coverage=rigid ? 0 : hash32(net.seed+net.sample*0x85ebca6bu);
   float time=rigid ? 0.f : net.time();
   float pdf=0,width=0,spread=rigid ? 0.f : 2*frame.camera.eye.w/frame.height;
+  float3 last_lt_n=rgb(0);
   for (unsigned depth=0;depth<=limit;depth++) {
     unsigned key=12*depth;
     unsigned sf=frame.ser_freq ? frame.ser_freq : 1u;
@@ -232,7 +233,7 @@ static __device__ Sample path(Ray ray,float3 forward,unsigned pixel,Net net,BsCa
     if (!depth) { s.guide.id=hit.id; s.guide.z=hit.t*dot(ray.d,forward); }
     if (depth==1) s.guide.second=hit.t;
     if (o.kind || (depth<limit && (rigid || !o.maps.emission) && peak(xyz(o.emit))>0)) {
-      float ratio=pdf && o.kind ? mis(pdf,panel_pdf(o,ray.d,hit.t,ray.o)) : 1.f;
+      float ratio=pdf && o.kind ? mis(pdf,panel_pdf(o,ray.d,hit.t,ray.o,last_lt_n,hit.id)) : 1.f;
       if (!o.one_sided || dot(xyz(o.z),ray.d)<0) {
         float3 emitted=weight*panel_emission(o,ray.o+ray.d*hit.t,-ray.d)*ratio;
         s.total=s.total+emitted;
@@ -328,6 +329,7 @@ static __device__ Sample path(Ray ray,float3 forward,unsigned pixel,Net net,BsCa
       spread=fmaxf(spread,.32f*br);
     }
     ray={f.p,wi};
+    last_lt_n=f.n;
   }
   s.diffuse=component_min(s.total,component_floor(s.diffuse+(s.total-first)*share,0.f));
   return s;

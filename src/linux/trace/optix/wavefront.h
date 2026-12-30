@@ -187,9 +187,9 @@ static bool wf_build_pipeline(Request *r, bool rigid) {
 static size_t wf_align256(size_t x) { return (x + 255u) & ~(size_t)255u; }
 
 static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t wave_cap,
-                            bool has_groups, bool has_glossy, bool has_media, bool need_pix,
+                            bool has_groups, bool has_glossy, bool has_media, bool has_lt, bool need_pix,
                             bool rigid, bool trace_rigid, bool keep_tint, bool need_sort,
-                            bool need_compact, uint32_t wf_flags,
+                            bool need_compact, uint32_t wf_flags, uint32_t ris_or_restir_m,
                             uint32_t n_streams, WfReservoir *cur_res, const WfReservoir *prev_res,
                             const float *guide_read, float *guide_write, float guide_cell,
                             WfQueues qs[WfMaxStreams]) {
@@ -210,6 +210,8 @@ static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t
   size_t o_wd1  = !rigid ? WF_CARVE(wave_cap, float) : 0;
   size_t o_cv0  = need_cov ? WF_CARVE(wave_cap, uint32_t) : 0;
   size_t o_cv1  = need_cov ? WF_CARVE(wave_cap, uint32_t) : 0;
+  size_t o_ltn0 = has_lt ? WF_CARVE(wave_cap, uint32_t) : 0;
+  size_t o_ltn1 = has_lt ? WF_CARVE(wave_cap, uint32_t) : 0;
   size_t o_d0   = WF_CARVE(wave_cap, BsCamVec4);
   size_t o_ind  = has_glossy ? WF_CARVE(wave_cap, BsCamVec4) : o_d0;
   size_t o_diff = has_glossy ? WF_CARVE(wave_cap, BsCamVec4) : 0;
@@ -253,6 +255,7 @@ static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t
       .b_slot = {(uint32_t *)(base + o_sl0), (uint32_t *)(base + o_sl1)},
       .b_width = {!rigid ? (float *)(base + o_wd0) : NULL, !rigid ? (float *)(base + o_wd1) : NULL},
       .b_cov = {need_cov ? (uint32_t *)(base + o_cv0) : NULL, need_cov ? (uint32_t *)(base + o_cv1) : NULL},
+      .b_lt_n = {has_lt ? (uint32_t *)(base + o_ltn0) : NULL, has_lt ? (uint32_t *)(base + o_ltn1) : NULL},
       .direct0 = (BsCamVec4 *)(base + o_d0), .indirect = (BsCamVec4 *)(base + o_ind),
       .diffuse = has_glossy ? (BsCamVec4 *)(base + o_diff) : NULL,
       .share = has_glossy ? (BsCamVec4 *)(base + o_sh) : NULL,
@@ -274,7 +277,7 @@ static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t
       .active_lp = need_compact ? (uint32_t *)(base + o_alp) : NULL,
       .cur_res = cur_res, .prev_res = prev_res,
       .guide_read = guide_read, .guide_write = guide_write, .guide_cell = guide_cell,
-      .wf_flags = wf_flags, .restir_m = wf_restir_m(),
+      .wf_flags = wf_flags, .restir_m = ris_or_restir_m,
     };
   }
   return true;
@@ -355,7 +358,7 @@ static bool wf_emit_tiles(Request *r, const RtLaunch *d, Resident *s, bool rigid
                           uint32_t n_depths, uint32_t sort_mode,
                           uint32_t n_streams, WfQueues qs[WfMaxStreams]) {
   WfPipeline *wfp = trace_rigid ? &g_wf.rigid : &g_wf.general;
-  bool use_exp = use_compact || ((qs[0].wf_flags & (WfFlagRestir | WfFlagGuide)) != 0u);
+  bool use_exp = use_compact || ((qs[0].wf_flags & (WfFlagRestir | WfFlagGuide | WfFlagRis)) != 0u);
   CUfunction sh_d0 = use_exp ? (rigid ? g_wf.shade_d0_exp_rigid : g_wf.shade_d0_exp_general)
                              : (rigid ? g_wf.shade_d0_rigid : g_wf.shade_d0_general);
   CUfunction sh_dn = use_exp ? (rigid ? g_wf.shade_dn_exp_rigid : g_wf.shade_dn_exp_general)
@@ -450,10 +453,11 @@ static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigi
   if (!d->width || !d->height || !spp) return true;
 
   bool use_restir = wf_restir_enabled();
+  uint32_t ris_m = use_restir ? 0u : wf_ris_m();
   bool use_guide = wf_guide_enabled();
   bool use_temp = wf_temporal_enabled() || wf_taau_enabled();
   bool use_compact = wf_adaptive_compact_enabled() && spp > 4u;
-  uint32_t pilot_spp = 4u;
+  uint32_t pilot_spp = wf_pilot_spp(spp);
   float compact_tol = d->camera.tuning.z > 0.f ? d->camera.tuning.z
                       : wf_env_float("BLOODSHOT_OPTIX_COMPACT_TOL", 0.06f, 0.005f, 0.5f);
   if (use_compact) {
@@ -474,7 +478,7 @@ static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigi
   float jx = 0.f, jy = 0.f;
   if (wf_taau_enabled()) wf_halton_jitter(s->temp_frame_seq, &jx, &jy);
 
-  uint32_t n_streams = wf_stream_count();
+  uint32_t n_streams = wf_stream_count(rigid);
   uint32_t tdim = wf_tile_dim(spp, d->glossy != NULL, rigid, n_streams);
   uint32_t tw_max = d->width < tdim ? d->width : tdim;
   uint32_t th_max = d->height < tdim ? d->height : tdim;
@@ -495,13 +499,15 @@ static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigi
   uint32_t wf_flags = (wf_env_eq1("BLOODSHOT_OPTIX_WF_WARP_ALLOC") ? WfFlagWarpAlloc : 0u) |
                       ((sort_mode == 1u || sort_mode == 2u) ? WfFlagSorted : 0u) |
                       (use_restir ? WfFlagRestir : 0u) |
+                      (ris_m ? WfFlagRis : 0u) |
                       (use_guide ? WfFlagGuide : 0u);
   if (!wf_ensure_streams(r, n_streams)) return false;
 
   WfQueues qs[WfMaxStreams] = {0};
   if (!wf_layout_arena(r, s, tile_cap, wave_cap, d->groups != NULL, d->glossy != NULL,
-                       d->media != NULL, !single_pass, rigid, trace_rigid, d->keep_tint != 0u,
-                       sort_mode != 0u, use_compact, wf_flags, n_streams, cur_res, prev_res,
+                       d->media != NULL, d->light_tree != NULL, !single_pass, rigid, trace_rigid,
+                       d->keep_tint != 0u, sort_mode != 0u, use_compact, wf_flags,
+                       use_restir ? wf_restir_m() : ris_m, n_streams, cur_res, prev_res,
                        guide_read, guide_write, guide_cell, qs))
     return false;
 

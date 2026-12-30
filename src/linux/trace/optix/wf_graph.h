@@ -29,13 +29,14 @@ static uint32_t wf_sort_mode(void) {
   return 0u;
 }
 
-static uint32_t wf_stream_count(void) {
+static uint32_t wf_stream_count(bool rigid) {
   const char *s = getenv("BLOODSHOT_OPTIX_WF_STREAMS");
   if (s && *s) {
+    if (strcmp(s, "auto") == 0) return rigid ? 2u : 4u;
     long v = strtol(s, NULL, 10);
     if (v >= 1 && v <= WfMaxStreams) return (uint32_t)v;
   }
-  return 1u;
+  return rigid ? 2u : 4u;
 }
 
 static void wf_exec_teardown(void) {

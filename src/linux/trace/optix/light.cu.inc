@@ -1,11 +1,16 @@
 // Power-heuristic MIS between analytic light picks and BSDF continuations.
 // The host has already built the linear sky pixels and solid-angle CDF.
+#include "light_tree.cu.inc"
+
 static __device__ float mis(float a,float b) {
   float r=b/fmaxf(a,1.e-30f);
   return 1.f/(1.f+r*r);
 }
+static __device__ float panel_area_pdf_pick(const RtDraw &o,float pick,float3 d,float distance) {
+  return pick*distance*distance/fmaxf(1.e-15f,fabsf(dot(d,xyz(o.z)))*o.area);
+}
 static __device__ float panel_area_pdf(const RtDraw &o,float3 d,float distance) {
-  return (1-frame.sky_pick)*o.pmf*distance*distance/fmaxf(1.e-15f,fabsf(dot(d,xyz(o.z)))*o.area);
+  return panel_area_pdf_pick(o,(1-frame.sky_pick)*o.pmf,d,distance);
 }
 
 // Near-field angular warp from ../aperture.h. The MIS path that hits a
@@ -51,8 +56,12 @@ static __device__ float strip_density(float x,float w,float k,float v) {
   float jac=(a>=0 || b<=0) ? A*B : w/(b/B-a/A),scale=1.f+k*fabsf(v);
   return jac/(scale*scale);
 }
-static __device__ float panel_pdf(const RtDraw &o,float3 d,float distance,float3 p) {
-  float pdf=panel_area_pdf(o,d,distance);
+template <bool UseLt = true>
+static __device__ float panel_pdf(const RtDraw &o,float3 d,float distance,float3 p,
+                                  float3 lt_n={0.f,0.f,0.f},unsigned obj_id=0u) {
+  float pick=(UseLt && frame.light_tree) ? lt_pmf_light(frame.light_tree,p,lt_n,obj_id)
+                                         : (1.f-frame.sky_pick)*o.pmf;
+  float pdf=panel_area_pdf_pick(o,pick,d,distance);
   Portal l;
   if (!portal(o,p,l)) return pdf;
   float x=dot(d*distance,l.u),y=dot(d*distance,l.v);
@@ -112,6 +121,7 @@ static __device__ float3 cell(unsigned i,float &pdf,float u,float v) {
 static __device__ void record_group(BsCamVec4 *groups,unsigned index,float3 value) {
   if (groups) groups[index]=vec(xyz(groups[index])+value);
 }
+template <bool UseLt = true>
 static __device__ float3 escaped(float3 dir,float pdf,unsigned pixel,bool first,bool terminal,
                                  BsCamVec4 *groups=nullptr,float3 weight={}) {
   const BsCamera &c=frame.camera;
@@ -120,14 +130,28 @@ static __device__ float3 escaped(float3 dir,float pdf,unsigned pixel,bool first,
              : xyz(c.sky)+xyz(c.dome)*powf(saturate(dir.y),c.dome.w);
   record_group(groups,0,sky*weight);
   if (frame.finite_suns) {
-    for (unsigned j=0;j<frame.lights;j++) {
-      const RtDraw &o=frame.draws[frame.draws[j].light];
-      float k=o.cone.x;
-      if (o.kind!=BS_DRAW_DIRECTIONAL || k>=1 || -dot(dir,xyz(o.z))<k) continue;
-      float p=(1-frame.sky_pick)*o.pmf/(2*PI*(1-k));
-      float3 sun=xyz(o.emit)*((pdf>0 ? mis(pdf,p) : 1.f)/(PI*(1-k)*(1+k)));
-      record_group(groups,o.group,weight*sun);
-      sky=sky+sun;
+    if (UseLt && frame.light_tree) {
+      const LtHeader &hdr=*reinterpret_cast<const LtHeader *>(frame.light_tree);
+      const LtDistant *dist=reinterpret_cast<const LtDistant *>(frame.light_tree+hdr.distant_offset);
+      for (unsigned j=0;j<hdr.distant_count;j++) {
+        const RtDraw &o=frame.draws[dist[j].light_idx];
+        float k=o.cone.x;
+        if (o.kind!=BS_DRAW_DIRECTIONAL || k>=1 || -dot(dir,xyz(o.z))<k) continue;
+        float p=(1-frame.sky_pick)*o.pmf/(2*PI*(1-k));
+        float3 sun=xyz(o.emit)*((pdf>0 ? mis(pdf,p) : 1.f)/(PI*(1-k)*(1+k)));
+        record_group(groups,o.group,weight*sun);
+        sky=sky+sun;
+      }
+    } else {
+      for (unsigned j=0;j<frame.lights;j++) {
+        const RtDraw &o=frame.draws[frame.draws[j].light];
+        float k=o.cone.x;
+        if (o.kind!=BS_DRAW_DIRECTIONAL || k>=1 || -dot(dir,xyz(o.z))<k) continue;
+        float p=(1-frame.sky_pick)*o.pmf/(2*PI*(1-k));
+        float3 sun=xyz(o.emit)*((pdf>0 ? mis(pdf,p) : 1.f)/(PI*(1-k)*(1+k)));
+        record_group(groups,o.group,weight*sun);
+        sky=sky+sun;
+      }
     }
   }
   if (plate || !frame.sky) return sky;
@@ -206,6 +230,7 @@ struct DirectSample {
   unsigned group;
   bool ok;
 };
+template <bool UseLt = true>
 static __device__ DirectSample direct_propose(const Surface &s,const Bsdf &b,float3 wo,
                                               Net net,unsigned key,bool last) {
   DirectSample out={};
@@ -217,16 +242,24 @@ static __device__ DirectSample direct_propose(const Surface &s,const Bsdf &b,flo
     emission=dome(a,v,wi,pdf);
   } else {
     if (!frame.lights) return out;
-    unsigned left=0,right=frame.lights-1;
     float u=(pick-frame.sky_pick)/(1-frame.sky_pick);
-    while (left<right) {
-      unsigned mid=(left+right)/2;
-      if (frame.draws[frame.draws[mid].light].cdf>u) right=mid; else left=mid+1;
+    unsigned obj_id=0u;
+    float pick_pmf=0.f;
+    if (UseLt && frame.light_tree) {
+      if (!lt_sample_light(frame.light_tree,s.p,s.n,u,obj_id,pick_pmf)) return out;
+    } else {
+      unsigned left=0,right=frame.lights-1;
+      while (left<right) {
+        unsigned mid=(left+right)/2;
+        if (frame.draws[frame.draws[mid].light].cdf>u) right=mid; else left=mid+1;
+      }
+      obj_id=frame.draws[left].light;
+      pick_pmf=(1-frame.sky_pick)*frame.draws[obj_id].pmf;
     }
-    const RtDraw &o=frame.draws[frame.draws[left].light];
+    const RtDraw &o=frame.draws[obj_id];
     out.group=o.group;
     emission=xyz(o.emit);
-    pdf=(1-frame.sky_pick)*o.pmf;
+    pdf=pick_pmf;
     if (o.kind==BS_DRAW_DIRECTIONAL) {
       float k=o.cone.x;
       wi=-xyz(o.z);
@@ -251,7 +284,7 @@ static __device__ DirectSample direct_propose(const Surface &s,const Bsdf &b,flo
       wi=d/end;
       if (o.one_sided && dot(wi,xyz(o.z))>=0) return out;
       emission=panel_emission(o,at,-wi);
-      pdf=density*panel_area_pdf(o,wi,end);
+      pdf=density*panel_area_pdf_pick(o,pick_pmf,wi,end);
       delta=!o.mask;
       specular=o.specular;
     }

@@ -18,6 +18,7 @@ enum {
   WfFlagRestir = 4u,
   WfFlagGuide = 8u,
   WfFlagCompact = 16u,
+  WfFlagRis = 32u,
 };
 
 // Compact 32-byte per-pixel direct-light reservoir for GPU ReSTIR-DI.
@@ -77,6 +78,7 @@ typedef struct {
   uint32_t *b_slot[2];  // sample-major slot = k * tile_count + lp
   float *b_width[2];    // mip footprint width (general)
   uint32_t *b_cov[2];   // stochastic coverage hash (general)
+  uint32_t *b_lt_n[2];  // oct-packed receiver normal for light-tree MIS (NULL when !light_tree)
   // Per-slot sample outputs (indexed by slot = k * tile_count + lp):
   BsCamVec4 *direct0;   // xyz = depth-0 emission + depth-0 direct light
   BsCamVec4 *indirect;  // xyz = all radiance from depth >= 1

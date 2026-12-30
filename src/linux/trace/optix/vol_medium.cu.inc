@@ -528,7 +528,7 @@ static __device__ VolSample path_volume(Ray ray, float3 forward, unsigned pixel,
         else if (!terminal && fog_path && glass.inside == miss)
           vol_fog_veil(ray, 0.f, fmaxf(0.f, vf.fog3.x - fog_dist), fog_dist, false, weight, s.total, fog_op, s.eye_vol, s.eye_tr, groups);
       }
-      float3 sky = weight * escaped(ray.d, pdf, pixel, first_surf, terminal, groups, weight);
+      float3 sky = weight * escaped<false>(ray.d, pdf, pixel, first_surf, terminal, groups, weight);
       s.total = s.total + sky;
       if (first_surf && glass.mask == 1u) s.sky = sky;
       break;
@@ -549,7 +549,7 @@ static __device__ VolSample path_volume(Ray ray, float3 forward, unsigned pixel,
       fog_dist += hit.t;
     }
     if (o.kind || (!terminal && !o.maps.emission && peak(xyz(o.emit)) > 0.f)) {
-      float ratio = pdf > 0.f && o.kind ? mis(pdf, panel_pdf(o, ray.d, hit.t, ray.o)) : 1.f;
+      float ratio = pdf > 0.f && o.kind ? mis(pdf, panel_pdf<false>(o, ray.d, hit.t, ray.o)) : 1.f;
       if (!o.one_sided || dot(xyz(o.z), ray.d) < 0.f) {
         float3 emitted = weight * panel_emission(o, ray.o + ray.d * hit.t, -ray.d) * ratio;
         s.total = s.total + emitted;
@@ -589,7 +589,7 @@ static __device__ VolSample path_volume(Ray ray, float3 forward, unsigned pixel,
     bool last = depth + 1u == limit && !(depth && (frame.lights || frame.sky) && b.ps + b.pc > 0.f && !vf.has_fire);
     float water = 0.f, ct;
     if (sh.water > 0.f) water = sh.water * glass_fresnel(saturate(dot(wo, f.g)), 1.f / 1.333f, ct);
-    DirectSample ds = direct_propose(f, b, wo, net, key, last);
+    DirectSample ds = direct_propose<false>(f, b, wo, net, key, last);
     float3 lamp_rad = rgb(0.f), lamp_diff = rgb(0.f);
     if (ds.ok && visible<false>(f.p, ds.wi, ds.end, coverage, time)) {
       float3 tr = rgb(1.f);
