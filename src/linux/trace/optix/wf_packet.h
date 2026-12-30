@@ -52,6 +52,11 @@ typedef struct {
   uint32_t id;
 } WfGuide;
 
+// 16-byte 128-bit coalesced guide for OIDN path (keep_tint=1): oct normal, half3 tint + half z, id.
+typedef struct {
+  uint32_t oct_n, tt0, tt1, id;
+} WfGuide16;
+
 typedef struct {
   BsCamVec4 diff_sum;   // xyz = sum, w = square
   BsCamVec4 gloss_sum;  // xyz = sum, w = square
@@ -78,8 +83,9 @@ typedef struct {
   BsCamVec4 *diffuse;   // xyz = depth-0 direct diffuse (NULL when !frame.glossy)
   BsCamVec4 *share;     // xyz = depth-0 diffuse share (NULL when !frame.glossy)
   BsCamVec4 *sky;       // xyz = depth-0 sky (NULL when !frame.media)
-  WfGuide *path_guide;  // 24 B/slot, written once at depth 0
-  float *path_second;   // 4 B/slot, written at depth 1 (keeps depth-1 L2 footprint tiny)
+  WfGuide *path_guide;  // 24 B/slot, written once at depth 0 (non-OIDN)
+  WfGuide16 *path_guide16; // 16 B/slot, 128-bit coalesced guide for OIDN (keep_tint=1)
+  float *path_second;   // 4 B/slot, written at depth 1 (NULL when OIDN & !glossy)
   BsCamVec4 *path_groups; // 8 per slot when frame.groups != NULL
   // Compacted hits (indexed by idx in [0, active_cur), or slot at depth 0):
   uint32_t *hit_id;

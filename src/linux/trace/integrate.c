@@ -713,8 +713,10 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   pt_elapsed(&stamp,"transport_total");
   if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
   if (filter_here && !e.filtered) {
-    if (use_oidn) { if ((error=pt_oidn_denoise(&e,s->optix))) goto done; }
-    else if (!s->optix || !pt_optix_filter_plate(&e,tmp)) pt_filter(&e,tmp);
+    if (use_oidn) {
+      if (!c[BS_CAM_PHOTONS] && !(c[BS_CAM_AIR_SIGMA_S]>0.f) && !s->reveal.mode && !e.cropped && !(aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups))) e.resolved_out=out;
+      if ((error=pt_oidn_denoise(&e,s->optix))) goto done;
+    } else if (!s->optix || !pt_optix_filter_plate(&e,tmp)) pt_filter(&e,tmp);
   }
   pt_elapsed(&stamp,"guides_filter");
   if ((error=pt_photons(&e))) goto done;
@@ -724,7 +726,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
     if ((error=pt_ensure_bvh(&world))) goto done;
     pt_reveal_apply(&e,&s->reveal);
   }
-  for (size_t j=0;j<n;j++) {
+  if (!e.resolved) for (size_t j=0;j<n;j++) {
     V4 v=e.output[j];
     if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
     for (int k=0;k<4;k++)

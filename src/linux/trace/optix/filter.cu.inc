@@ -289,3 +289,5 @@ extern "C" __global__ __launch_bounds__(256) void pt_optix_filter_pass(RtFilterP
     p.to[idx] = b4(dout);
   }
 }
+
+#include "oidn_gpu.cu.inc"

@@ -101,7 +101,8 @@ typedef struct {
   V4 *output;
   V4 *glossy;
   V4 *filter_tmp;
-  bool has_glossy,allow_gpu_filter,filtered;
+  float *resolved_out;
+  bool has_glossy,allow_gpu_filter,filtered,resolved;
   Guide *guide;
   PtMedia *media;
   V *matte;
@@ -179,6 +180,11 @@ bool pt_optix_filter_plate(Exposure *e,V4 *tmp);
 bool pt_optix_shafts_plate(Exposure *e);
 bool pt_optix_upscale_plate(const V4 *src,unsigned sw,unsigned sh,V4 *dst,unsigned dw,unsigned dh,bool zero_w);
 bool pt_optix_grade_bgra(const V4 *src,unsigned w,unsigned h,const float *g,uint32_t seed,uint8_t *bgra);
+bool pt_optix_oidn_pack_plate(const Exposure *e,const uint8_t *eflags,uint32_t draw_count,
+                              void *dst_col,void *dst_alb,void *dst_nrm,V4 *saved_rgb,
+                              bool split,bool f32,bool mist,bool allow_bypass);
+bool pt_optix_oidn_unpack_plate(Exposure *e,const void *src_col,const V4 *saved_rgb,
+                                float *resolved_out,bool f32);
 bool pt_oidn_enabled(void);
 const char *pt_oidn_denoise(Exposure *e,bool prefer_cuda);
 #else
@@ -189,6 +195,13 @@ static inline bool pt_optix_upscale_plate(const V4 *s,unsigned sw,unsigned sh,V4
 }
 static inline bool pt_optix_grade_bgra(const V4 *s,unsigned w,unsigned h,const float *g,uint32_t sd,uint8_t *b) {
   (void)s; (void)w; (void)h; (void)g; (void)sd; (void)b; return false;
+}
+static inline bool pt_optix_oidn_pack_plate(const Exposure *e,const uint8_t *ef,uint32_t dc,
+    void *c,void *a,void *n,V4 *sv,bool sp,bool f32,bool ms,bool ab) {
+  (void)e;(void)ef;(void)dc;(void)c;(void)a;(void)n;(void)sv;(void)sp;(void)f32;(void)ms;(void)ab; return false;
+}
+static inline bool pt_optix_oidn_unpack_plate(Exposure *e,const void *sc,const V4 *sv,float *ro,bool f32) {
+  (void)e;(void)sc;(void)sv;(void)ro;(void)f32; return false;
 }
 static inline bool pt_oidn_enabled(void) { return false; }
 static inline const char *pt_oidn_denoise(Exposure *e,bool p) { (void)e; (void)p; return NULL; }

@@ -17,9 +17,9 @@
 static const unsigned char program[]={
 #embed <trace.optixir>
 };
-static const char filter_program[]={
-#embed <filter.ptx>
-,0};
+static const unsigned char filter_program[]={
+#embed <filter.fatbin>
+};
 
 typedef struct {
   OptixModule module;
@@ -36,7 +36,7 @@ typedef struct {
   OptixDeviceContext context;
   Pipeline general,rigid;
   CUmodule filter_mod;
-  CUfunction filter_fn;
+  CUfunction filter_fn,oidn_pack_fn,oidn_unpack_fn;
   Resident scene;
   CUstream build,trace;
   CUevent ready;
@@ -97,8 +97,11 @@ static bool initialize(Request *r) {
   if (gpu.api.optixDeviceContextGetProperty(gpu.context,
         OPTIX_DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING,&ser_flags,sizeof ser_flags)==OPTIX_SUCCESS)
     gpu.ser=ser_flags!=0;
-  if (cuModuleLoadData(&gpu.filter_mod,filter_program)==CUDA_SUCCESS)
+  if (cuModuleLoadData(&gpu.filter_mod,filter_program)==CUDA_SUCCESS) {
     (void)cuModuleGetFunction(&gpu.filter_fn,gpu.filter_mod,"pt_optix_filter_pass");
+    (void)cuModuleGetFunction(&gpu.oidn_pack_fn,gpu.filter_mod,"pt_optix_oidn_pack_kernel");
+    (void)cuModuleGetFunction(&gpu.oidn_unpack_fn,gpu.filter_mod,"pt_optix_oidn_unpack_kernel");
+  }
   return true;
 }
 
@@ -450,7 +453,9 @@ static bool bind_dome(Request *r,const RtFrame *f,RtLaunch *d) {
   const RtLaunch *h=&f->launch;
   size_t sky=(size_t)h->sky_width*h->sky_height;
   if (!sky) return true;
-  if (gpu.direct) return true;
+  const char *dd=getenv("BLOODSHOT_OPTIX_DOME_DEV");
+  bool use_dev=dd && strcmp(dd,"1")==0;
+  if (gpu.direct && !use_dev) return true;
   if (s->dome_id!=f->dome_id || !s->sky_buf.ptr) {
     if (!upload_named(r,&s->sky_buf,h->sky,sky*sizeof(BsCamVec4),0) ||
         !upload_named(r,&s->cdf_buf,h->cdf,(sky+1)*sizeof(double),0) ||

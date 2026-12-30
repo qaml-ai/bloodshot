@@ -29,6 +29,8 @@ static RtFilter *filter_fn;
 static RtShafts *shafts_fn;
 static RtUpscale *upscale_fn;
 static RtGrade *grade_fn;
+static RtOidnPack *oidn_pack_fn;
+static RtOidnUnpack *oidn_unpack_fn;
 static char unavailable[512];
 
 static bool gpu_volumes_enabled(void) {
@@ -53,6 +55,8 @@ static void load(void) {
     shafts_fn=(RtShafts *)dlsym(lib,"pt_optix_shafts");
     upscale_fn=(RtUpscale *)dlsym(lib,"pt_optix_upscale");
     grade_fn=(RtGrade *)dlsym(lib,"pt_optix_grade");
+    oidn_pack_fn=(RtOidnPack *)dlsym(lib,"pt_optix_oidn_pack");
+    oidn_unpack_fn=(RtOidnUnpack *)dlsym(lib,"pt_optix_oidn_unpack");
   }
   if (!render) {
     const char *error=dlerror();
@@ -384,5 +388,34 @@ bool pt_optix_grade_bgra(const V4 *src,unsigned w,unsigned h,const float *g,uint
   memcpy(job.g,g,sizeof job.g);
   char message[256];
   return grade_fn(BS_OPTIX_ABI,&job,message,sizeof message)!=0;
+}
+
+bool pt_optix_oidn_pack_plate(const Exposure *e,const uint8_t *eflags,uint32_t draw_count,
+                              void *dst_col,void *dst_alb,void *dst_nrm,V4 *saved_rgb,
+                              bool split,bool f32,bool mist,bool allow_bypass) {
+  pthread_once(&once,load);
+  if (!oidn_pack_fn || !e || !e->output || !e->guide || !dst_col || !dst_alb || !dst_nrm || !saved_rgb) return false;
+  RtOidnPackJob job={
+    .output=(const BsCamVec4 *)e->output,.glossy=(const BsCamVec4 *)e->glossy,
+    .guide_raw=e->guide,.emitter_flags=eflags,
+    .dst_col=dst_col,.dst_alb=dst_alb,.dst_nrm=dst_nrm,.saved_rgb=(BsCamVec4 *)saved_rgb,
+    .ox=e->roi_x,.oy=e->roi_y,.w=e->roi_w,.h=e->roi_h,.full_w=e->width,.draw_count=draw_count,
+    .split=split?1u:0u,.f32=f32?1u:0u,.mist=mist?1u:0u,.allow_bypass=allow_bypass?1u:0u,
+  };
+  char message[256];
+  return oidn_pack_fn(BS_OPTIX_ABI,&job,message,sizeof message)!=0;
+}
+
+bool pt_optix_oidn_unpack_plate(Exposure *e,const void *src_col,const V4 *saved_rgb,
+                                float *resolved_out,bool f32) {
+  pthread_once(&once,load);
+  if (!oidn_unpack_fn || !e || !e->output || !src_col || !saved_rgb) return false;
+  RtOidnUnpackJob job={
+    .src_col=src_col,.saved_rgb=(const BsCamVec4 *)saved_rgb,.output=(BsCamVec4 *)e->output,
+    .resolved_out=resolved_out,.ox=e->roi_x,.oy=e->roi_y,.w=e->roi_w,.h=e->roi_h,
+    .full_w=e->width,.f32=f32?1u:0u,
+  };
+  char message[256];
+  return oidn_unpack_fn(BS_OPTIX_ABI,&job,message,sizeof message)!=0;
 }
 #endif

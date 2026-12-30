@@ -8,9 +8,9 @@
 static const unsigned char wf_trace_program[] = {
 #embed <wf_trace.optixir>
 };
-static const char wf_kernels_program[] = {
-#embed <wf_kernels.ptx>
-,0};
+static const unsigned char wf_kernels_program[] = {
+#embed <wf_kernels.fatbin>
+};
 
 typedef struct {
   OptixModule module;
@@ -24,7 +24,7 @@ typedef struct {
   CUmodule mod;
   CUdeviceptr frame_sym, temp_sym;
   CUfunction init_tile, next_depth, shade_d0_rigid, shade_d0_general;
-  CUfunction shade_dn_rigid, shade_dn_general, resolve_single, accum, resolve;
+  CUfunction shade_dn_rigid, shade_dn_general, resolve_single, resolve_single_groups, accum, resolve;
   CUfunction shade_d0_exp_rigid, shade_d0_exp_general;
   CUfunction shade_dn_exp_rigid, shade_dn_exp_general;
   CUfunction sort_prefix, sort_hits_count, sort_hits_scatter;
@@ -45,7 +45,7 @@ static uint32_t wf_tile_dim(uint32_t spp, bool has_glossy, bool rigid, uint32_t 
   const char *s = getenv("BLOODSHOT_OPTIX_WF_TILE");
   if (s && *s) {
     long v = strtol(s, NULL, 10);
-    if (v >= 16 && v <= 256) return (uint32_t)v;
+    if (v >= 16 && v <= 4096) return (uint32_t)v;
   }
   // Size 2D tiles for GB10's 24 MiB L2 working-set sweet spot.
   // Cap rigid tiles at 64 when running >=2 concurrent streams so both arenas stay L2-resident.
@@ -112,6 +112,7 @@ static bool wf_load_kernels(Request *r) {
   CUDA(cuModuleGetFunction(&g_wf.shade_dn_exp_rigid, g_wf.mod, "wf_shade_dn_exp_rigid"));
   CUDA(cuModuleGetFunction(&g_wf.shade_dn_exp_general, g_wf.mod, "wf_shade_dn_exp_general"));
   CUDA(cuModuleGetFunction(&g_wf.resolve_single, g_wf.mod, "wf_resolve_single"));
+  CUDA(cuModuleGetFunction(&g_wf.resolve_single_groups, g_wf.mod, "wf_resolve_single_groups"));
   CUDA(cuModuleGetFunction(&g_wf.accum, g_wf.mod, "wf_accum"));
   CUDA(cuModuleGetFunction(&g_wf.resolve, g_wf.mod, "wf_resolve"));
   CUDA(cuModuleGetFunction(&g_wf.sort_prefix, g_wf.mod, "wf_sort_prefix"));
@@ -187,11 +188,14 @@ static size_t wf_align256(size_t x) { return (x + 255u) & ~(size_t)255u; }
 
 static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t wave_cap,
                             bool has_groups, bool has_glossy, bool has_media, bool need_pix,
-                            bool rigid, bool need_sort, bool need_compact, uint32_t wf_flags,
+                            bool rigid, bool trace_rigid, bool keep_tint, bool need_sort,
+                            bool need_compact, uint32_t wf_flags,
                             uint32_t n_streams, WfReservoir *cur_res, const WfReservoir *prev_res,
                             const float *guide_read, float *guide_write, float guide_cell,
                             WfQueues qs[WfMaxStreams]) {
   size_t off = 0;
+  bool need_cov = !rigid && !trace_rigid;
+  bool need_sec = !(keep_tint && !has_glossy);
 #define WF_CARVE(count, T) (off = wf_align256(off), off += (size_t)(count) * sizeof(T), off - (size_t)(count) * sizeof(T))
   size_t o_cnt  = WF_CARVE(WfCounterTotal, uint32_t);
   size_t o_ro0  = WF_CARVE(wave_cap, BsCamVec4);
@@ -204,15 +208,16 @@ static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t
   size_t o_sl1  = WF_CARVE(wave_cap, uint32_t);
   size_t o_wd0  = !rigid ? WF_CARVE(wave_cap, float) : 0;
   size_t o_wd1  = !rigid ? WF_CARVE(wave_cap, float) : 0;
-  size_t o_cv0  = !rigid ? WF_CARVE(wave_cap, uint32_t) : 0;
-  size_t o_cv1  = !rigid ? WF_CARVE(wave_cap, uint32_t) : 0;
+  size_t o_cv0  = need_cov ? WF_CARVE(wave_cap, uint32_t) : 0;
+  size_t o_cv1  = need_cov ? WF_CARVE(wave_cap, uint32_t) : 0;
   size_t o_d0   = WF_CARVE(wave_cap, BsCamVec4);
   size_t o_ind  = has_glossy ? WF_CARVE(wave_cap, BsCamVec4) : o_d0;
   size_t o_diff = has_glossy ? WF_CARVE(wave_cap, BsCamVec4) : 0;
   size_t o_sh   = has_glossy ? WF_CARVE(wave_cap, BsCamVec4) : 0;
   size_t o_sky  = has_media ? WF_CARVE(wave_cap, BsCamVec4) : 0;
-  size_t o_pg   = WF_CARVE(wave_cap, WfGuide);
-  size_t o_psec = WF_CARVE(wave_cap, float);
+  size_t o_pg   = keep_tint ? 0 : WF_CARVE(wave_cap, WfGuide);
+  size_t o_pg16 = keep_tint ? WF_CARVE(wave_cap, WfGuide16) : 0;
+  size_t o_psec = need_sec ? WF_CARVE(wave_cap, float) : 0;
   size_t o_pgrp = has_groups ? WF_CARVE(8ull * wave_cap, BsCamVec4) : 0;
   size_t o_hid  = WF_CARVE(wave_cap, uint32_t);
   size_t o_htri = WF_CARVE(wave_cap, uint32_t);
@@ -224,7 +229,7 @@ static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t
   size_t o_shr  = WF_CARVE(wave_cap, BsCamVec4);
   size_t o_shdf = has_glossy ? WF_CARVE(wave_cap, BsCamVec4) : 0;
   size_t o_shsl = WF_CARVE(wave_cap, uint32_t);
-  size_t o_shcv = !rigid ? WF_CARVE(wave_cap, uint32_t) : 0;
+  size_t o_shcv = need_cov ? WF_CARVE(wave_cap, uint32_t) : 0;
   size_t o_pix  = need_pix ? WF_CARVE(tile_cap, WfPixel) : 0;
   size_t o_xgrp = (need_pix && has_groups) ? WF_CARVE(8ull * tile_cap, BsCamVec4) : 0;
   size_t o_sidx = need_sort ? WF_CARVE(wave_cap, uint32_t) : 0;
@@ -247,19 +252,21 @@ static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t
       .b_w = {(BsCamVec4 *)(base + o_w0), (BsCamVec4 *)(base + o_w1)},
       .b_slot = {(uint32_t *)(base + o_sl0), (uint32_t *)(base + o_sl1)},
       .b_width = {!rigid ? (float *)(base + o_wd0) : NULL, !rigid ? (float *)(base + o_wd1) : NULL},
-      .b_cov = {!rigid ? (uint32_t *)(base + o_cv0) : NULL, !rigid ? (uint32_t *)(base + o_cv1) : NULL},
+      .b_cov = {need_cov ? (uint32_t *)(base + o_cv0) : NULL, need_cov ? (uint32_t *)(base + o_cv1) : NULL},
       .direct0 = (BsCamVec4 *)(base + o_d0), .indirect = (BsCamVec4 *)(base + o_ind),
       .diffuse = has_glossy ? (BsCamVec4 *)(base + o_diff) : NULL,
       .share = has_glossy ? (BsCamVec4 *)(base + o_sh) : NULL,
       .sky = has_media ? (BsCamVec4 *)(base + o_sky) : NULL,
-      .path_guide = (WfGuide *)(base + o_pg), .path_second = (float *)(base + o_psec),
+      .path_guide = keep_tint ? NULL : (WfGuide *)(base + o_pg),
+      .path_guide16 = keep_tint ? (WfGuide16 *)(base + o_pg16) : NULL,
+      .path_second = need_sec ? (float *)(base + o_psec) : NULL,
       .path_groups = has_groups ? (BsCamVec4 *)(base + o_pgrp) : NULL,
       .hit_id = (uint32_t *)(base + o_hid), .hit_tri = (uint32_t *)(base + o_htri),
       .hit_u = (float *)(base + o_hu), .hit_v = (float *)(base + o_hv), .hit_t = (float *)(base + o_ht),
       .sh_o = (BsCamVec4 *)(base + o_sho), .sh_d = (BsCamVec4 *)(base + o_shd),
       .sh_rad = (BsCamVec4 *)(base + o_shr),
       .sh_diff = has_glossy ? (BsCamVec4 *)(base + o_shdf) : NULL,
-      .sh_slot = (uint32_t *)(base + o_shsl), .sh_cov = !rigid ? (uint32_t *)(base + o_shcv) : NULL,
+      .sh_slot = (uint32_t *)(base + o_shsl), .sh_cov = need_cov ? (uint32_t *)(base + o_shcv) : NULL,
       .pix = need_pix ? (WfPixel *)(base + o_pix) : NULL,
       .pix_groups = (need_pix && has_groups) ? (BsCamVec4 *)(base + o_xgrp) : NULL,
       .sort_idx = need_sort ? (uint32_t *)(base + o_sidx) : NULL,
@@ -270,6 +277,16 @@ static bool wf_layout_arena(Request *r, Resident *s, uint32_t tile_cap, uint32_t
       .wf_flags = wf_flags, .restir_m = wf_restir_m(),
     };
   }
+  return true;
+}
+
+static bool wf_trace_rigid(const RtFrame *f) {
+  const RtLaunch *h = &f->launch;
+  if (h->motion_count || h->alpha || h->sphere_count) return false;
+  for (unsigned i = 0; i < f->instance_count; ++i)
+    if (f->instances[i].keys || f->instances[i].alpha) return false;
+  for (unsigned i = 0; i < h->count; ++i)
+    if (!h->draws[i].kind && (h->spans[4u * h->draws[i].mesh + 1u] & BS_SPAN_MOVING)) return false;
   return true;
 }
 
@@ -332,12 +349,12 @@ static bool wf_emit_wave(Request *r, WfPipeline *wfp, CUfunction sh_d0, CUfuncti
   return true;
 }
 
-static bool wf_emit_tiles(Request *r, const RtLaunch *d, Resident *s, bool rigid,
+static bool wf_emit_tiles(Request *r, const RtLaunch *d, Resident *s, bool rigid, bool trace_rigid,
                           uint32_t spp, uint32_t limit, uint32_t tdim, uint32_t batch_max,
                           bool single_pass, bool use_compact, uint32_t pilot_spp, float compact_tol,
                           uint32_t n_depths, uint32_t sort_mode,
                           uint32_t n_streams, WfQueues qs[WfMaxStreams]) {
-  WfPipeline *wfp = rigid ? &g_wf.rigid : &g_wf.general;
+  WfPipeline *wfp = trace_rigid ? &g_wf.rigid : &g_wf.general;
   bool use_exp = use_compact || ((qs[0].wf_flags & (WfFlagRestir | WfFlagGuide)) != 0u);
   CUfunction sh_d0 = use_exp ? (rigid ? g_wf.shade_d0_exp_rigid : g_wf.shade_d0_exp_general)
                              : (rigid ? g_wf.shade_d0_rigid : g_wf.shade_d0_general);
@@ -389,7 +406,7 @@ static bool wf_emit_tiles(Request *r, const RtLaunch *d, Resident *s, bool rigid
       }
       if (!single_pass) {
         void *ia[] = {&q, &tcnt};
-        CUDA(cuLaunchKernel(g_wf.init_tile, blk_pix, 1, 1, 32, 1, 1, 0, st, ia, NULL));
+        CUDA(cuLaunchKernel(g_wf.init_tile, (tcnt + 127u) / 128u, 1, 1, 128, 1, 1, 0, st, ia, NULL));
       }
       for (uint32_t sbase = 0u; sbase < spp; sbase += batch_max) {
         uint32_t sbatch = spp - sbase < batch_max ? spp - sbase : batch_max;
@@ -400,15 +417,16 @@ static bool wf_emit_tiles(Request *r, const RtLaunch *d, Resident *s, bool rigid
           return false;
         if (single_pass) {
           void *rs[] = {&q, &tx, &ty, &tw, &th, &spp};
-          CUDA(cuLaunchKernel(g_wf.resolve_single, blk_pix, 1, 1, 32, 1, 1, 0, st, rs, NULL));
+          CUfunction rfn = d->groups ? g_wf.resolve_single_groups : g_wf.resolve_single;
+          CUDA(cuLaunchKernel(rfn, (tcnt + 127u) / 128u, 1, 1, 128, 1, 1, 0, st, rs, NULL));
         } else {
           void *ac[] = {&q, &tcnt, &sbase, &sbatch};
-          CUDA(cuLaunchKernel(g_wf.accum, blk_pix, 1, 1, 32, 1, 1, 0, st, ac, NULL));
+          CUDA(cuLaunchKernel(g_wf.accum, (tcnt + 127u) / 128u, 1, 1, 128, 1, 1, 0, st, ac, NULL));
         }
       }
       if (!single_pass) {
         void *rv[] = {&q, &tx, &ty, &tw, &th};
-        CUDA(cuLaunchKernel(g_wf.resolve, blk_pix, 1, 1, 32, 1, 1, 0, st, rv, NULL));
+        CUDA(cuLaunchKernel(g_wf.resolve, (tcnt + 127u) / 128u, 1, 1, 128, 1, 1, 0, st, rv, NULL));
       }
     }
   }
@@ -422,7 +440,8 @@ static bool wf_emit_tiles(Request *r, const RtLaunch *d, Resident *s, bool rigid
 }
 
 static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigid) {
-  if (!wf_load_kernels(r) || !wf_build_pipeline(r, rigid)) return false;
+  bool trace_rigid = rigid || wf_trace_rigid(f);
+  if (!wf_load_kernels(r) || !wf_build_pipeline(r, trace_rigid)) return false;
   Resident *s = &gpu.scene;
   RtLaunch d_local = *d_in;
   const RtLaunch *d = &d_local;
@@ -457,10 +476,17 @@ static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigi
 
   uint32_t n_streams = wf_stream_count();
   uint32_t tdim = wf_tile_dim(spp, d->glossy != NULL, rigid, n_streams);
-  uint32_t tile_cap = tdim * tdim;
+  uint32_t tw_max = d->width < tdim ? d->width : tdim;
+  uint32_t th_max = d->height < tdim ? d->height : tdim;
+  uint32_t tile_cap = tw_max * th_max;
   bool adaptive = !use_compact && d->camera.tuning.z > 0.f;
   uint32_t max_wave = 262144u;
+  const char *bs = getenv("BLOODSHOT_OPTIX_WF_BATCH");
   uint32_t batch_max = adaptive ? 4u : (max_wave / tile_cap);
+  if (bs && *bs) {
+    long bv = strtol(bs, NULL, 10);
+    if (bv >= 1 && bv <= (long)spp) batch_max = (uint32_t)bv;
+  }
   if (batch_max < 1u) batch_max = 1u;
   if (batch_max > spp) batch_max = spp;
   bool single_pass = !adaptive && !use_compact && (batch_max == spp);
@@ -474,9 +500,9 @@ static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigi
 
   WfQueues qs[WfMaxStreams] = {0};
   if (!wf_layout_arena(r, s, tile_cap, wave_cap, d->groups != NULL, d->glossy != NULL,
-                       d->media != NULL, !single_pass, rigid, sort_mode != 0u, use_compact,
-                       wf_flags, n_streams, cur_res, prev_res, guide_read, guide_write,
-                       guide_cell, qs))
+                       d->media != NULL, !single_pass, rigid, trace_rigid, d->keep_tint != 0u,
+                       sort_mode != 0u, use_compact, wf_flags, n_streams, cur_res, prev_res,
+                       guide_read, guide_write, guide_cell, qs))
     return false;
 
   uint32_t ntx = (d->width + tdim - 1u) / tdim;
@@ -544,7 +570,7 @@ static bool wf_run(Request *r, const RtFrame *f, const RtLaunch *d_in, bool rigi
   free(tp);
   if (!up_ok) return false;
   CUDA(cuMemcpyHtoDAsync(g_wf.frame_sym, d, sizeof *d, gpu.trace));
-  if (!wf_emit_tiles(r, d, s, rigid, spp, limit, tdim, batch_max, single_pass,
+  if (!wf_emit_tiles(r, d, s, rigid, trace_rigid, spp, limit, tdim, batch_max, single_pass,
                      use_compact, pilot_spp, compact_tol, n_depths, sort_mode, n_streams, qs))
     return false;
   return wf_temporal_finish(r, d, d_in->camera.temporal.x, use_restir, use_guide);

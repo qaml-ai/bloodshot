@@ -114,3 +114,5 @@ typedef int RtFilter(uint64_t abi,const RtFilterJob *job,char *message,size_t ca
 typedef int RtShafts(uint64_t abi,const RtShaftsJob *job,char *message,size_t capacity);
 typedef int RtUpscale(uint64_t abi,const RtUpscaleJob *job,char *message,size_t capacity);
 typedef int RtGrade(uint64_t abi,const RtGradeJob *job,char *message,size_t capacity);
+typedef int RtOidnPack(uint64_t abi,const RtOidnPackJob *job,char *message,size_t capacity);
+typedef int RtOidnUnpack(uint64_t abi,const RtOidnUnpackJob *job,char *message,size_t capacity);

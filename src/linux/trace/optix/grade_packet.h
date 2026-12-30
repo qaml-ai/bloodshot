@@ -34,3 +34,21 @@ typedef struct {
   RtGradeStop stop;
   float g[BS_CINEMA_SLOTS];
 } RtGradeDevParams;
+
+typedef struct {
+  const BsCamVec4 *output, *glossy;
+  const void *guide_raw;
+  const uint8_t *emitter_flags;
+  void *dst_col, *dst_alb, *dst_nrm;
+  BsCamVec4 *saved_rgb;
+  uint32_t ox, oy, w, h, full_w, draw_count;
+  uint32_t split, f32, mist, allow_bypass;
+} RtOidnPackJob;
+
+typedef struct {
+  const void *src_col;
+  const BsCamVec4 *saved_rgb;
+  BsCamVec4 *output;
+  float *resolved_out;
+  uint32_t ox, oy, w, h, full_w, f32;
+} RtOidnUnpackJob;

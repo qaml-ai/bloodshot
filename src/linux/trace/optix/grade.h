@@ -5,9 +5,9 @@
 #include <float.h>
 #include "../../../gpu/color_transfer_abi.h"
 
-static const char grade_program[] = {
-#embed <grade.ptx>
-, 0};
+static const unsigned char grade_program[] = {
+#embed <grade.fatbin>
+};
 
 typedef struct {
   CUmodule mod;
@@ -78,6 +78,16 @@ static bool grade_run_gauss(Request *r, Resident *s, CUdeviceptr img, CUdevicept
   return true;
 }
 
+static bool grade_populate_pair(uintptr_t a, size_t ab, uintptr_t b, size_t bb) {
+  static uintptr_t last[2];
+  static size_t last_sz[2];
+  if (last[0] == a && last[1] == b && last_sz[0] == ab && last_sz[1] == bb) return false;
+  if (a) populate((void *)a, ab);
+  if (b) populate((void *)b, bb);
+  last[0] = a; last[1] = b; last_sz[0] = ab; last_sz[1] = bb;
+  return true;
+}
+
 int pt_optix_upscale(uint64_t abi, const RtUpscaleJob *job, char *message, size_t capacity) {
   if (abi != BS_OPTIX_ABI || !job || !job->src || !job->dst ||
       !job->sw || !job->sh || !job->dw || !job->dh) return 0;
@@ -90,6 +100,8 @@ int pt_optix_upscale(uint64_t abi, const RtUpscaleJob *job, char *message, size_
     CUcontext previous;
     if (grade_load(r) && gpu.direct) {
       Resident *s = &gpu.scene;
+      grade_populate_pair((uintptr_t)job->src, (size_t)job->sw * job->sh * sizeof(BsCamVec4),
+                          (uintptr_t)job->dst, (size_t)job->dw * job->dh * sizeof(BsCamVec4));
       size_t tmp_bytes = (size_t)job->dw * job->sh * sizeof(BsCamVec4);
       if (reserve(r, &s->grade_up_tmp, tmp_bytes)) {
         const BsCamVec4 *src = job->src;
@@ -259,6 +271,13 @@ int pt_optix_grade(uint64_t abi, const RtGradeJob *job, char *message, size_t ca
       }
       // 3. Develop + sRGB + grain + dither -> BGRA8 directly into host output!
       if (ok) {
+        static uintptr_t last_bgra;
+        static size_t last_bgra_sz;
+        size_t bgra_bytes = (size_t)w * h * 4u;
+        if (last_bgra != (uintptr_t)job->bgra || last_bgra_sz != bgra_bytes) {
+          populate(job->bgra, bgra_bytes);
+          last_bgra = (uintptr_t)job->bgra; last_bgra_sz = bgra_bytes;
+        }
         RtGradeDevParams dp = {
           .src = d_src, .light = d_light, .tail = d_tail, .ap_spread = d_ap, .bgra = job->bgra,
           .w = w, .h = h, .lw = lw, .lh = lh, .seed = job->seed,
@@ -274,6 +293,78 @@ int pt_optix_grade(uint64_t abi, const RtGradeJob *job, char *message, size_t ca
              cuda_ok(r, cuStreamSynchronize(gpu.trace), "sync(grade)");
       }
       pt_elapsed(&r->stamp, "gpu_grade");
+    }
+    CUresult pop = cuCtxPopCurrent(&previous);
+    if (ok) ok = cuda_ok(r, pop, "restore CUDA context");
+  }
+  pthread_mutex_unlock(&lock);
+  return ok ? 1 : 0;
+}
+
+int pt_optix_oidn_pack(uint64_t abi, const RtOidnPackJob *job, char *message, size_t capacity) {
+  if (abi != BS_OPTIX_ABI || !job || !job->output || !job->guide_raw || !job->dst_col ||
+      !job->dst_alb || !job->dst_nrm || !job->saved_rgb || !job->w || !job->h) return 0;
+  if (message && capacity) message[0] = 0;
+  Request request = {.message = message, .capacity = capacity, .stamp = pt_timer()};
+  Request *r = &request;
+  bool ok = false;
+  pthread_mutex_lock(&lock);
+  if (push_context(r)) {
+    CUcontext previous;
+    if ((gpu.context || initialize(r)) && gpu.direct && gpu.oidn_pack_fn) {
+      Resident *s = &gpu.scene;
+      RtOidnPackJob djob = *job;
+      ok = true;
+      if (job->draw_count && job->emitter_flags) {
+        ok = upload_named(r, &s->grade_kern, job->emitter_flags, job->draw_count, gpu.trace);
+        if (ok) djob.emitter_flags = (const uint8_t *)(uintptr_t)s->grade_kern.ptr;
+      }
+      if (ok) {
+        static uintptr_t last_saved;
+        static size_t last_saved_sz;
+        size_t sv_bytes = (size_t)job->w * job->h * sizeof(BsCamVec4);
+        if (last_saved != (uintptr_t)job->saved_rgb || last_saved_sz != sv_bytes) {
+          populate(job->saved_rgb, sv_bytes);
+          last_saved = (uintptr_t)job->saved_rgb; last_saved_sz = sv_bytes;
+        }
+        void *args[] = {&djob};
+        ok = cuda_ok(r, cuLaunchKernel(gpu.oidn_pack_fn, (job->w + 15u) / 16u, (job->h + 15u) / 16u, 1,
+                                       16, 16, 1, 0, gpu.trace, args, NULL), "oidn_pack_gpu") &&
+             cuda_ok(r, cuStreamSynchronize(gpu.trace), "sync(oidn_pack)");
+      }
+    }
+    CUresult pop = cuCtxPopCurrent(&previous);
+    if (ok) ok = cuda_ok(r, pop, "restore CUDA context");
+  }
+  pthread_mutex_unlock(&lock);
+  return ok ? 1 : 0;
+}
+
+int pt_optix_oidn_unpack(uint64_t abi, const RtOidnUnpackJob *job, char *message, size_t capacity) {
+  if (abi != BS_OPTIX_ABI || !job || !job->src_col || !job->saved_rgb || !job->output ||
+      !job->w || !job->h) return 0;
+  if (message && capacity) message[0] = 0;
+  Request request = {.message = message, .capacity = capacity, .stamp = pt_timer()};
+  Request *r = &request;
+  bool ok = false;
+  pthread_mutex_lock(&lock);
+  if (push_context(r)) {
+    CUcontext previous;
+    if ((gpu.context || initialize(r)) && gpu.direct && gpu.oidn_unpack_fn) {
+      if (job->resolved_out) {
+        static uintptr_t last_res;
+        static size_t last_res_sz;
+        size_t rb = (size_t)job->w * job->h * 4u * sizeof(float);
+        if (last_res != (uintptr_t)job->resolved_out || last_res_sz != rb) {
+          populate(job->resolved_out, rb);
+          last_res = (uintptr_t)job->resolved_out; last_res_sz = rb;
+        }
+      }
+      RtOidnUnpackJob djob = *job;
+      void *args[] = {&djob};
+      ok = cuda_ok(r, cuLaunchKernel(gpu.oidn_unpack_fn, (job->w + 15u) / 16u, (job->h + 15u) / 16u, 1,
+                                     16, 16, 1, 0, gpu.trace, args, NULL), "oidn_unpack_gpu") &&
+           cuda_ok(r, cuStreamSynchronize(gpu.trace), "sync(oidn_unpack)");
     }
     CUresult pop = cuCtxPopCurrent(&previous);
     if (ok) ok = cuda_ok(r, pop, "restore CUDA context");

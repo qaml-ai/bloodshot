@@ -355,8 +355,9 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
       if (q.indirect != q.direct0) q.indirect[slot] = vec(rgb(0.f));
       if (q.diffuse) { q.diffuse[slot] = vec(rgb(0.f)); q.share[slot] = vec(shv); }
       if (q.sky) q.sky[slot] = vec(sky_v);
-      q.path_guide[slot] = wf_pack_guide(gn, gr, gt, gz, gid);
-      q.path_second[slot] = 0.f;
+      if (q.path_guide16) wf_store_guide16(q.path_guide16, slot, gn, gt, gz, gid);
+      else if (q.path_guide) q.path_guide[slot] = wf_pack_guide(gn, gr, gt, gz, gid);
+      if (q.path_second) q.path_second[slot] = 0.f;
     }
   }
   unsigned limit = (unsigned)frame.camera.quality.y;
@@ -370,7 +371,7 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
       q.sh_rad[spos] = vec(sh_rad, __uint_as_float(sh_grp));
       if (q.sh_diff) q.sh_diff[spos] = vec(sh_diff);
       q.sh_slot[spos] = slot;
-      if constexpr (!rigid) q.sh_cov[spos] = sh_cov;
+      if constexpr (!rigid) if (q.sh_cov) q.sh_cov[spos] = sh_cov;
     }
     unsigned npos = warp_alloc ? wf_warp_alloc(want_nx, q.counters + WfCounterNext)
                                : wf_block_alloc(want_nx, &s_nx_cnt, &s_nx_base, q.counters + WfCounterNext);
@@ -379,7 +380,7 @@ static __device__ void wf_shade_d0_impl(WfQueues q, unsigned tile_x, unsigned ti
       q.b_rd[1][npos] = vec(nx_d, nx_pdf);
       q.b_w[1][npos] = vec(nx_w, nx_spread);
       q.b_slot[1][npos] = slot;
-      if constexpr (!rigid) { q.b_width[1][npos] = nx_width; q.b_cov[1][npos] = sh_cov; }
+      if constexpr (!rigid) { q.b_width[1][npos] = nx_width; if (q.b_cov[1]) q.b_cov[1][npos] = sh_cov; }
     }
   }
 }
@@ -420,7 +421,7 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
     float time = rigid ? 0.f : ro.w;
     float pdf = rd.w;
     sh_time = time;
-    sh_cov = rigid ? 0u : q.b_cov[cur_buf][idx];
+    sh_cov = (rigid || !q.b_cov[cur_buf]) ? 0u : q.b_cov[cur_buf][idx];
     BsCamVec4 *groups = frame.groups ? q.path_groups + 8ull * slot : nullptr;
 
     unsigned hid = q.hit_id[idx];
@@ -430,7 +431,7 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
       q.indirect[slot] = vec(xyz(ind) + sky);
     } else {
       Hit hit = {hid, q.hit_tri[idx], q.hit_u[idx], q.hit_v[idx], q.hit_t[idx]};
-      if (depth == 1u) q.path_second[slot] = hit.t;
+      if (depth == 1u && q.path_second) q.path_second[slot] = hit.t;
       const RtDraw &o = frame.draws[hid];
       if (o.kind || (depth < limit && (rigid || !o.maps.emission) && peak(xyz(o.emit)) > 0.f)) {
         float ratio = pdf && o.kind ? mis(pdf, panel_pdf(o, ray_d, hit.t, ray_o)) : 1.f;
@@ -539,7 +540,7 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
       q.sh_d[spos] = vec(sh_wi, sh_time);
       q.sh_rad[spos] = vec(sh_rad, __uint_as_float(sh_grp));
       q.sh_slot[spos] = slot;
-      if constexpr (!rigid) q.sh_cov[spos] = sh_cov;
+      if constexpr (!rigid) if (q.sh_cov) q.sh_cov[spos] = sh_cov;
     }
     unsigned nbuf = cur_buf ^ 1u;
     unsigned npos = warp_alloc ? wf_warp_alloc(want_nx, q.counters + WfCounterNext)
@@ -549,7 +550,7 @@ static __device__ void wf_shade_dn_impl(WfQueues q, unsigned tile_x, unsigned ti
       q.b_rd[nbuf][npos] = vec(nx_d, nx_pdf);
       q.b_w[nbuf][npos] = vec(nx_w, nx_spread);
       q.b_slot[nbuf][npos] = slot;
-      if constexpr (!rigid) { q.b_width[nbuf][npos] = nx_width; q.b_cov[nbuf][npos] = sh_cov; }
+      if constexpr (!rigid) { q.b_width[nbuf][npos] = nx_width; if (q.b_cov[nbuf]) q.b_cov[nbuf][npos] = sh_cov; }
     }
   }
 }
@@ -602,7 +603,8 @@ static __device__ void wf_fold_batch(WfPixel &p, BsCamVec4 *pg, const WfQueues &
       float3 share = xyz(q.share[slot]);
       dval = component_min(total, component_floor(diff + ind * share, 0.f));
     }
-    RtGuide sg = wf_unpack_guide(q.path_guide[slot], q.path_second[slot]);
+    RtGuide sg = q.path_guide16 ? wf_load_guide16(q.path_guide16, slot)
+                                : wf_unpack_guide(q.path_guide[slot], q.path_second ? q.path_second[slot] : 0.f);
     if (frame.media && q.sky) p.sky_acc = vec(xyz(p.sky_acc) + xyz(q.sky[slot]));
     if (frame.matte && sg.id < frame.count) {
       unsigned mg = frame.draws[sg.id].matte;
@@ -699,16 +701,23 @@ static __device__ void wf_write_pixel(WfPixel &p, const BsCamVec4 *pg, unsigned 
 
 extern "C" __global__ void wf_resolve_single(WfQueues q, unsigned tx, unsigned ty,
                                              unsigned tw, unsigned th, unsigned spp) {
-  unsigned tile_count = tw * th;
-  unsigned lp = blockIdx.x * blockDim.x + threadIdx.x;
+  unsigned tile_count = tw * th, lp = blockIdx.x * blockDim.x + threadIdx.x;
+  if (lp >= tile_count) return;
+  WfPixel p = {};
+  p.guide.id = reflected_guide;
+  wf_fold_batch(p, nullptr, q, lp, tile_count, 0u, spp);
+  wf_write_pixel(p, nullptr, (ty + lp / tw) * frame.width + (tx + lp % tw));
+}
+extern "C" __global__ void wf_resolve_single_groups(WfQueues q, unsigned tx, unsigned ty,
+                                                    unsigned tw, unsigned th, unsigned spp) {
+  unsigned tile_count = tw * th, lp = blockIdx.x * blockDim.x + threadIdx.x;
   if (lp >= tile_count) return;
   WfPixel p = {};
   p.guide.id = reflected_guide;
   BsCamVec4 pg[8];
-  if (frame.groups) for (unsigned j = 0u; j < 8u; ++j) pg[j] = vec(rgb(0.f));
-  wf_fold_batch(p, frame.groups ? pg : nullptr, q, lp, tile_count, 0u, spp);
-  unsigned pixel = (ty + lp / tw) * frame.width + (tx + lp % tw);
-  wf_write_pixel(p, frame.groups ? pg : nullptr, pixel);
+  for (unsigned j = 0u; j < 8u; ++j) pg[j] = vec(rgb(0.f));
+  wf_fold_batch(p, pg, q, lp, tile_count, 0u, spp);
+  wf_write_pixel(p, pg, (ty + lp / tw) * frame.width + (tx + lp % tw));
 }
 
 extern "C" __global__ void wf_accum(WfQueues q, unsigned tile_count, unsigned sbase, unsigned sbatch) {

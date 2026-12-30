@@ -98,6 +98,11 @@ static bool oidn_f32_env(void) {
   return v && strcmp(v, "1") == 0;
 }
 
+static bool oidn_gpu_pack_enabled(void) {
+  const char *v = getenv("BLOODSHOT_OPTIX_GPU_OIDN");
+  return !v || strcmp(v, "0") != 0;
+}
+
 static int oidn_quality_env(void) {
   const char *v = getenv("BLOODSHOT_DENOISE_QUALITY");
   if (v && strcmp(v, "balanced") == 0) return BS_OIDN_QUALITY_BALANCED;
@@ -632,7 +637,22 @@ const char *pt_oidn_denoise(Exposure *e, bool prefer_cuda) {
         .allow_bypass = allow_bypass,
       };
       double t_exec0 = log_info ? pt_clock_ms() : 0.0;
-      bs_rows(rh, oidn_pack_row, &job);
+      bool gpu_oidn = prefer_cuda && g_oidn.is_cuda && g_oidn.use_managed && !use_staging &&
+                      !e->cropped && oidn_gpu_pack_enabled();
+      bool packed_gpu = false;
+      if (gpu_oidn) {
+        uint8_t *eflags = w->count ? malloc(w->count) : NULL;
+        if (!w->count || eflags) {
+          for (unsigned j = 0u; j < w->count; ++j) {
+            const Material *m = &w->objects[j].m;
+            eflags[j] = (m->finish.w != 0.f || peak(m->emit.xyz) > 0.f) ? 1u : 0u;
+          }
+          packed_gpu = pt_optix_oidn_pack_plate(e, eflags, w->count, p0, p1, p2, g_oidn.saved_rgb,
+                                                job.split, f32, mist, allow_bypass);
+          free(eflags);
+        }
+      }
+      if (!packed_gpu) bs_rows(rh, oidn_pack_row, &job);
       if (use_staging) {
         g_oidn.write_buffer(g_oidn.oidn_buf[0], 0, bytes, p0);
         g_oidn.write_buffer(g_oidn.oidn_buf[1], 0, bytes, p1);
@@ -656,7 +676,11 @@ const char *pt_oidn_denoise(Exposure *e, bool prefer_cuda) {
         ok = oidn_check_err("oidnReadBuffer");
       }
       if (ok) {
-        bs_rows(rh, oidn_unpack_row, &job);
+        if (packed_gpu && pt_optix_oidn_unpack_plate(e, p0, g_oidn.saved_rgb, e->resolved_out, f32)) {
+          if (e->resolved_out) e->resolved = true;
+        } else {
+          bs_rows(rh, oidn_unpack_row, &job);
+        }
         e->has_glossy = false;
         e->filtered = true;
       }

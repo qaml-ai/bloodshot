@@ -64,10 +64,7 @@ extern "C" __global__ void wf_sort_hits_scatter(WfQueues q) {
   unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
   unsigned b = 0u, my_off = 0u;
   bool valid = tid < active;
-  if (valid) {
-    b = wf_hit_bin(q.hit_id[tid]);
-    my_off = atomicAdd(&s_cnt[b], 1u);
-  }
+  if (valid) { b = wf_hit_bin(q.hit_id[tid]); my_off = atomicAdd(&s_cnt[b], 1u); }
   __syncthreads();
   if (threadIdx.x < 16u && s_cnt[threadIdx.x])
     s_base[threadIdx.x] = atomicAdd(&q.sort_bins[16u + threadIdx.x], s_cnt[threadIdx.x]);
@@ -97,10 +94,7 @@ extern "C" __global__ void wf_sort_rays_scatter(WfQueues q, unsigned cbuf) {
   unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
   unsigned b = 0u, my_off = 0u;
   bool valid = tid < active;
-  if (valid) {
-    b = wf_ray_bin(q.b_rd[cbuf][tid]);
-    my_off = atomicAdd(&s_cnt[b], 1u);
-  }
+  if (valid) { b = wf_ray_bin(q.b_rd[cbuf][tid]); my_off = atomicAdd(&s_cnt[b], 1u); }
   __syncthreads();
   if (threadIdx.x < 16u && s_cnt[threadIdx.x])
     s_base[threadIdx.x] = atomicAdd(&q.sort_bins[16u + threadIdx.x], s_cnt[threadIdx.x]);
@@ -132,6 +126,22 @@ static __device__ float3 wf_unpack_nrm(uint32_t p) {
     ox = tx; oy = ty;
   }
   return unit(make_float3(ox, oy, oz));
+}
+
+static __device__ void wf_store_guide16(WfGuide16 *dst, unsigned slot, float3 n, float3 tint, float z, unsigned id) {
+  uint32_t pn = dot(n, n) < 1e-8f ? 0x80008000u : wf_pack_nrm(n);
+  __half2 a = __floats2half2_rn(tint.x, tint.y), b = __floats2half2_rn(tint.z, fminf(z, 65000.f));
+  reinterpret_cast<uint4 *>(dst)[slot] = make_uint4(pn, *reinterpret_cast<const uint32_t *>(&a),
+                                                    *reinterpret_cast<const uint32_t *>(&b), id);
+}
+static __device__ RtGuide wf_load_guide16(const WfGuide16 *src, unsigned slot) {
+  uint4 u = reinterpret_cast<const uint4 *>(src)[slot];
+  float3 n = u.x == 0x80008000u ? rgb(0.f) : wf_unpack_nrm(u.x);
+  float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
+  float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&u.z));
+  RtGuide r = {};
+  r.normal = {n.x, n.y, n.z, 0.f}; r.tint = {a.x, a.y, b.x, 0.f}; r.z = b.y; r.id = u.w;
+  return r;
 }
 
 static __device__ float3 wf_prev_world_pos(float3 pw, unsigned id, const WfTemporalParams &tp,
